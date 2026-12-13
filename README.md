@@ -7,6 +7,10 @@ not maintained to the standard of the RefineID applications. Read
 `aosp-keychain-external-key/` is the parked AOSP KeyChain patch series moved
 from `refineid/android`; its own README says what it is and what it needs.
 
+`card-passkey-demo/` is the archived card-backed passkey explainer page and
+ES384 WebAuthn relying party demo (formerly hosted at `www.refineid.fi/passkey/`
+and `passkeydemo.refineid.fi`), together with its deployment notes.
+
 `konqueror-bridge/` is a local proxy that does TLS client authentication with a
 card for Konqueror on FreeBSD; see its README.
 

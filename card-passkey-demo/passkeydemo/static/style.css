@@ -1,0 +1,58 @@
+/* Copyright 2026 Petri Koistinen. Licensed under the Apache License, Version 2.0. */
+:root {
+  color-scheme: light dark;
+  --paper: #faf9f6;
+  --surface: #fff;
+  --ink: #192c32;
+  --muted: #53656a;
+  --line: #d8e1df;
+  --accent: #145a50;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 0 clamp(1.25rem, 5vw, 4rem) 3rem;
+  background: var(--paper);
+  color: var(--ink);
+  font: 1rem/1.65 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { max-width: 44rem; margin-inline: auto; }
+h1 { font-size: clamp(2rem, 5vw, 3rem); line-height: 1.1; letter-spacing: -.02em; }
+.lede { color: var(--muted); }
+a { color: var(--accent); text-underline-offset: .22em; }
+label { display: block; margin-block: 1.5rem .4rem; font-weight: 650; }
+input, textarea {
+  box-sizing: border-box;
+  width: 100%;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: inherit;
+  padding: .7rem .8rem;
+  font: inherit;
+}
+textarea { min-height: 7rem; }
+button {
+  margin-top: 1rem;
+  border: 0;
+  background: var(--accent);
+  color: #fff;
+  padding: .7rem 1.2rem;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+button + button { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
+button:hover { filter: brightness(1.08); }
+.status:empty { display: none; }
+.status, .notice {
+  border-left: .25rem solid var(--accent);
+  padding-left: 1rem;
+}
+.compose { margin-block: 2.5rem; }
+.entry { border-top: 1px solid var(--line); padding-block: 1.2rem; }
+.entry p { margin: 0 0 .4rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.entry footer, .footer { color: var(--muted); font-size: .9rem; }
+@media (prefers-color-scheme: dark) {
+  :root { --paper: #12191b; --surface: #182123; --ink: #e8efed; --muted: #a3b4b1; --line: #2a3a3c; --accent: #6fc3ae; }
+  button { color: #0c1416; }
+}

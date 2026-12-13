@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Passkeys on a card &middot; RefineID</title>
+<meta name="description" content="Why a passkey whose private key lives on a Finnish ID card answers only the sites that ask for its algorithm, and a demo relying party that asks.">
+<style>
+:root {
+  color-scheme: light dark;
+  --paper: #faf9f6;
+  --surface: #fff;
+  --ink: #192c32;
+  --muted: #53656a;
+  --line: #d8e1df;
+  --accent: #145a50;
+  --tint: #e7efeb;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 0 clamp(1.25rem, 5vw, 4rem) 3rem;
+  background: var(--paper);
+  color: var(--ink);
+  font: 1rem/1.65 system-ui, -apple-system, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+header, main { max-width: 56rem; margin-inline: auto; }
+header .bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  padding-block: 1.6rem;
+  border-bottom: 1px solid var(--line);
+}
+.wordmark { font-size: 1.5rem; font-weight: 750; letter-spacing: -.065em; }
+a { color: var(--accent); text-underline-offset: .22em; text-decoration-thickness: 1px; }
+a:hover { text-decoration-thickness: 2px; }
+h1 { font-size: clamp(2.2rem, 5vw, 3.6rem); line-height: 1.1; letter-spacing: -.02em; margin-block: 2.5rem 1rem; }
+h2 { font-size: 1.35rem; margin-block: 2.75rem .5rem; }
+.lede { font-size: 1.15rem; color: var(--muted); }
+code, pre { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .92em; }
+code { background: var(--tint); padding: .1em .35em; }
+pre { background: var(--surface); border: 1px solid var(--line); padding: 1rem; overflow-x: auto; }
+pre code { background: none; padding: 0; }
+.note { border-left: .25rem solid var(--accent); padding-left: 1rem; }
+table { border-collapse: collapse; width: 100%; margin-block: 1rem; }
+th, td { text-align: left; padding: .5rem .75rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-weight: 650; }
+footer { margin-top: 3rem; padding-top: 1.5rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .9rem; }
+@media (prefers-color-scheme: dark) {
+  :root { --paper: #12191b; --surface: #182123; --ink: #e8efed; --muted: #a3b4b1; --line: #2a3a3c; --accent: #6fc3ae; --tint: #1f2c2e; }
+}
+</style>
+</head>
+<body>
+<header><div class="bar">
+  <a class="wordmark" href="https://www.refineid.fi/">RefineID</a>
+  <nav><a href="https://www.refineid.fi/demo/">Card login demo</a></nav>
+</div></header>
+<main>
+<h1>Passkeys on a card</h1>
+<p class="lede">A passkey keeps its private key in an authenticator instead of a
+password database. RefineID keeps it on a Finnish ID card, where the card signs
+and the PIN never leaves the phone. That is the whole idea, and it runs into a
+negotiation that decides whether a site can be served at all.</p>
+
+<h2>What a site asks for</h2>
+<p>Creating a passkey begins with the relying party sending
+<code>PublicKeyCredentialCreationOptions</code>, which includes
+<code>pubKeyCredParams</code>: the signature algorithms it is prepared to verify.
+The authenticator picks one it can produce and names it in the credential's COSE
+key. The algorithm is not a preference; it is bound to the key and to the curve.</p>
+<pre><code>pubKeyCredParams: [
+  { type: "public-key", alg: -7 },    // ES256, ECDSA P-256 with SHA-256
+  { type: "public-key", alg: -257 }   // RS256, RSASSA-PKCS1-v1_5 with SHA-256
+]</code></pre>
+
+<h2>Why a card is different</h2>
+<p>The FINEID authentication key is an ECDSA P-384 key, so the only credential it
+can produce is ES384 (<code>alg: -35</code>). A P-384 key cannot sign P-256: the
+signature size, the hash and the verification routine all differ. When a site
+offers only ES256 and RS256, there is no algorithm the card can answer, and a
+correct authenticator refuses rather than inventing a credential.</p>
+<p class="note">That refusal is not a bug in the site or the card. It is the
+algorithm negotiation working as written. A relying party that wants
+card-backed credentials must list ES384 in <code>pubKeyCredParams</code>, and
+verify 96-byte ECDSA signatures with SHA-384.</p>
+
+<h2>The second gate: the platform</h2>
+<p>On Android the browser hands the credential to Credential Manager, which
+passes the request to the credential provider and converts the provider's
+response back into a Mojo object. The conversion is strict: the response needs a
+well-formed <code>attestationObject</code> for a registration and
+<code>authenticatorData</code> plus <code>signature</code> for an assertion,
+each base64url encoded, with <code>clientDataJSON</code> hashing to the value the
+platform asked the provider to sign. A response missing a member fails here,
+before the relying party sees anything.</p>
+
+<h2>A site that asks</h2>
+<p><a href="https://passkeydemo.refineid.fi/">passkeydemo.refineid.fi</a> is a
+guestbook whose relying party accepts ES384 alongside the algorithms platform
+passkeys use. It verifies the ceremony itself: the challenge it issued, the
+origin it serves, the relying party identifier, the user-presence and
+user-verification flags, and the signature over the authenticator data and the
+hashed client data.</p>
+<table>
+  <caption>Accepted credential algorithms</caption>
+  <thead><tr><th scope="col">COSE</th><th scope="col">Name</th><th scope="col">Authenticator</th></tr></thead>
+  <tbody>
+    <tr><td>-35</td><td>ES384</td><td>FINEID card, ECDSA P-384</td></tr>
+    <tr><td>-7</td><td>ES256</td><td>Platform passkeys, ECDSA P-256</td></tr>
+    <tr><td>-257</td><td>RS256</td><td>Platform passkeys, RSA</td></tr>
+    <tr><td>-8</td><td>EdDSA</td><td>Platform passkeys, Ed25519</td></tr>
+  </tbody>
+</table>
+<p>Sign in there with a card-backed credential or an ordinary platform passkey
+and the same checks decide. That is what a relying party has to do for card
+passkeys to be usable, and it is a small, well-specified amount of work.</p>
+
+<h2>What this does not change</h2>
+<p>It does not make mainstream sites accept a P-384 card. Those sites choose
+ES256 and RS256, and a card authenticator cannot answer them. Reaching those
+sites needs a key the card can sign ES256 with, which is a question about the
+card's key material and its certificate policy, not about the browser.</p>
+
+<footer>
+<p><a href="https://www.w3.org/TR/webauthn-2/">W3C WebAuthn Level 2</a> &middot;
+<a href="https://www.rfc-editor.org/rfc/rfc9052">RFC 9052, COSE</a> &middot;
+<a href="https://www.refineid.fi/demo/">RefineID card login demo</a></p>
+<p>RefineID is free software under the Apache License 2.0.</p>
+</footer>
+</main>
+</body>
+</html>
