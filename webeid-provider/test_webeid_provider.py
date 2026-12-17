@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 """Hermetic unit tests for the eu.webeid native host and installer."""
 
 from __future__ import annotations

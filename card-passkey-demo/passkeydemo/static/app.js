@@ -1,4 +1,5 @@
-// Copyright 2026 Petri Koistinen. Licensed under the Apache License, Version 2.0.
+// Copyright 2026 Petri Koistinen
+// SPDX-License-Identifier: Apache-2.0
 // The browser half of the ceremony: ask the server for options, hand them to
 // the authenticator, and send back exactly what it produced.
 

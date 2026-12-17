@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Copyright 2026 Petri Koistinen. Licensed under the Apache License, Version 2.0.
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 #
 # Verifies the booted patched Pixel 4 image from an AOSP checkout whose
 # packages/apps/RefineID is this directory.

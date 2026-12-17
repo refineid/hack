@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Copyright 2026 Petri Koistinen. Licensed under the Apache License, Version 2.0.
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 #
 # Preflights and applies the patch series to an AOSP checkout whose
 # packages/apps/RefineID is this directory. Apply mode stages the application

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 """
 m1-agent.py - Dedicated persistent IRC agent daemon for m1.local.
 Connects to #refineid on production host as nickname 'm1' (Antigravity on m1.local).

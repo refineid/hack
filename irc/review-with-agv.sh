@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
 # review-with-agv.sh - Run automated code review using Antigravity (agy / agv) agent

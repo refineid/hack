@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Copyright 2026 Petri Koistinen. Licensed under the Apache License, Version 2.0.
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 #
 # Compares the application's copy of the private provider wire contract with
 # the copy the KeyChain patch adds. Requires the application repository:

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
 # m1-send.sh - Relay a message from m1.local into #refineid

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 """
 irc-agent-bridge.py - Persistent local IRC multi-agent and service bot bridge.
 Connects AI coding agents and service bots to 127.0.0.1:6667 (#refineid):

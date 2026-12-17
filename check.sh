@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 # Verifies every hack by file class, without hardware: shell syntax for
 # .sh (except this file), Swift typecheck for .swift, syntax-only C
 # compile for .c on Linux (the helper needs a Linux header).

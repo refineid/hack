@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Copyright 2026 Petri Koistinen. Licensed under the Apache License, Version 2.0.
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 """Development server for the passkey guestbook.
 
 Serves the same `application()` the CGI entry point uses, over HTTP on

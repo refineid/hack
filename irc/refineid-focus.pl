@@ -1,3 +1,5 @@
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 # refineid-focus.pl - Auto-focus #refineid and suppress startup noise
 use strict;
 use warnings;

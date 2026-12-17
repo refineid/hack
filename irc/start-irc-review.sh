@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
 # start-irc-review.sh - Manage local test and production IRC review environments

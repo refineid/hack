@@ -1,4 +1,6 @@
-# Copyright 2026 Petri Koistinen. Licensed under the Apache License, Version 2.0.
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
+
 """Make the passkey demo importable when pytest runs from the repository root."""
 
 from __future__ import annotations

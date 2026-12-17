@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
 # discuss-with-muse.sh - Stateful multi-turn code review discussion with Muse Code agent

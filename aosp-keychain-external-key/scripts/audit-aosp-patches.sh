@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Copyright 2026 Petri Koistinen. Licensed under the Apache License, Version 2.0.
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 #
 # Replays the patch series against sparse upstream checkouts of the pinned
 # AOSP tag without a full AOSP tree. Replay mode stages the application and

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Copyright 2026 Petri Koistinen. Licensed under the Apache License, Version 2.0.
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 #
 # Installs the ncurses 5 host libraries that Android 13's legacy RenderScript
 # Clang needs, copied from the AOSP checkout named by the argument.

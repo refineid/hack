@@ -1,4 +1,6 @@
-# Copyright 2026 Petri Koistinen. Licensed under the Apache License, Version 2.0.
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
+
 """Verification tests: the card's ES384 and the platform algorithms."""
 
 from __future__ import annotations

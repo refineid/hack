@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Copyright 2026 Petri Koistinen. Licensed under the Apache License, Version 2.0.
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 #
 # Builds the patched aosp_flame-userdebug image in an AOSP checkout whose
 # packages/apps/RefineID is this directory. Staging the application needs

@@ -1,3 +1,5 @@
+// Copyright 2026 Petri Koistinen
+// SPDX-License-Identifier: Apache-2.0
 // dplist: list the DATA-PROTECTION keychain store from the shell.
 //
 // The plain kcdump query cannot see this store at all (errSecMissingEntitlement

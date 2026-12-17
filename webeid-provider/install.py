@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 """Cross-platform installer registering RefineID as the `eu.webeid` native host.
 
 Installs host.py, a platform launcher (host.cmd on Windows, host.sh on POSIX),

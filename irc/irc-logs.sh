@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
 # irc-logs.sh - View and search RefineID IRC channel chat logs (#refineid)

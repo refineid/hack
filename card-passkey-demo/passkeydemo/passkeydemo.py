@@ -1,4 +1,6 @@
-# Copyright 2026 Petri Koistinen. Licensed under the Apache License, Version 2.0.
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
+
 """Passkey guestbook: a relying party that accepts card-backed credentials.
 
 The page runs the WebAuthn ceremony in the browser, and this program checks

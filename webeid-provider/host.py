@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 """Official Web eID (`eu.webeid`) native messaging host.
 
 Implements the native messaging protocol spoken by the official store-signed

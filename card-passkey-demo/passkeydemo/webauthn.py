@@ -1,4 +1,6 @@
-# Copyright 2026 Petri Koistinen. Licensed under the Apache License, Version 2.0.
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
+
 """Relying-party side of WebAuthn.
 
 A relying party verifies the ceremony itself: the client data names the

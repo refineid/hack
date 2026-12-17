@@ -1,3 +1,5 @@
+// Copyright 2026 Petri Koistinen
+// SPDX-License-Identifier: Apache-2.0
 // kcdump: list macOS keychain items, inspect ownership, and explore the security model.
 //
 // ============================================================================
