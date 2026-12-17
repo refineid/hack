@@ -1,5 +1,8 @@
 #!/bin/sh
+# Copyright 2026 Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
 # Pre-commit gate for refineid/hack:
+#   0. Check SPDX copyright headers on staged source/script files
 #   1. Check for Git whitespace errors (trailing whitespace, space-tab conflicts)
 #   2. Reject commits that contain only whitespace churn
 #   3. Validate Shell scripts (sh -n, shellcheck if available)
@@ -7,6 +10,11 @@
 #   5. Validate Python files (py_compile and webeid-provider unit tests)
 
 set -eu
+
+REPO_TOP=$(git rev-parse --show-toplevel)
+if [ -f "$REPO_TOP/script/check-spdx-headers.py" ]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 "$REPO_TOP/script/check-spdx-headers.py" --staged || exit 1
+fi
 
 # Determine target commit for diff (HEAD or empty tree for new repo)
 if git rev-parse --verify HEAD >/dev/null 2>&1; then
