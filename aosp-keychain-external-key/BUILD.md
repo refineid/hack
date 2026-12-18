@@ -78,14 +78,14 @@ not be copied into this public repository.
 Place this directory at the fixed product path `packages/apps/RefineID`, for
 example by cloning refineid-hack beside the AOSP tree and linking it:
 
-    git clone https://github.com/refineid/refineid-hack ../refineid-hack
+    git clone https://github.com/refineid/hack ../refineid-hack
     ln -s "$PWD/../refineid-hack/aosp-keychain-external-key" \
       packages/apps/RefineID
 
 Clone the application repository outside the AOSP tree and export its path;
 the staging step builds the unsigned APK from it:
 
-    git clone https://github.com/refineid/refineid-android ../refineid-android
+    git clone --recurse-submodules https://github.com/refineid/android ../refineid-android
     export REFINEID_ANDROID="$PWD/../refineid-android"
 
 From the AOSP root, first verify all pinned bases without changing them:
