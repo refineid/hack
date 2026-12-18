@@ -2,7 +2,7 @@
 
 This is RefineID's experimental AOSP patch series: it lets the Android system
 KeyChain sign TLS client authentication with the card, per
-[ADR 0012](https://github.com/refineid/refineid-android/blob/main/doc/architecture/0012-platform-keychain-external-key.md)
+[ADR 0012](https://github.com/refineid/android/blob/main/doc/architecture/0012-platform-keychain-external-key.md)
 of refineid-android. It moved here from refineid-android on 2026-11-07, taken
 from its commit `e41ecd4a3d9371e9be206a868519f838fbcd5de9`. It works only on a
 custom Pixel 4 image built from these patches and has nothing to do with the
