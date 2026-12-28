@@ -1,0 +1,215 @@
+From 5de3e81d4713043938006aadbdb04703b2716f20 Mon Sep 17 00:00:00 2001
+From: Petri Koistinen <petri.koistinen@iki.fi>
+Date: Mon, 28 Dec 2026 02:07:40 +0200
+Subject: [PATCH 2/3] LibRequests+LibWebView+Hub+UI: Plumb client certificate
+ selection IPC
+
+Add an asynchronous select_client_certificate IPC message across
+RequestServerControlClient, LibWebView, HubClient, and UI/Qt so
+RequestServer can ask the active UI process to choose a client
+certificate chain and return an out-of-process signing socket FD.
+---
+ .../LibRequests/RequestControlClient.cpp      |  7 +++++
+ Libraries/LibRequests/RequestControlClient.h  |  2 ++
+ Libraries/LibWebView/Application.cpp          | 28 +++++++++++++++++++
+ Libraries/LibWebView/Application.h            |  2 ++
+ Services/Hub/ConnectionFromUI.cpp             | 15 ++++++++++
+ Services/Hub/HubClient.ipc                    |  2 ++
+ .../RequestServerControlClient.ipc            |  5 ++++
+ UI/Qt/HubConnection.cpp                       | 11 ++++++++
+ UI/Qt/HubConnection.h                         |  1 +
+ 9 files changed, 73 insertions(+)
+
+diff --git a/Libraries/LibRequests/RequestControlClient.cpp b/Libraries/LibRequests/RequestControlClient.cpp
+index 8fc4a81beab1864771899b6f85def4cdfa4ef308..67c0b0325c09b54355d76f3db392d5d20978ae24 100644
+--- a/Libraries/LibRequests/RequestControlClient.cpp
++++ b/Libraries/LibRequests/RequestControlClient.cpp
+@@ -40,6 +40,13 @@ void RequestControlClient::rejected_certificate(ByteString host, u16 port, ByteS
+         on_rejected_certificate(host, port, fingerprint, errors, details);
+ }
+ 
++void RequestControlClient::select_client_certificate(int client_id, Optional<u64> page_id, ByteString host, u16 port, Vector<ByteBuffer> ca_names, IPC::Reply<Vector<ByteBuffer>, Optional<IPC::File>> reply)
++{
++    if (!on_select_client_certificate)
++        return reply({}, {});
++    on_select_client_certificate(client_id, page_id, host, port, ca_names, move(reply));
++}
++
+ void RequestControlClient::client_disconnected(int client_id)
+ {
+     if (on_client_disconnected)
+diff --git a/Libraries/LibRequests/RequestControlClient.h b/Libraries/LibRequests/RequestControlClient.h
+index 19c4caffefcc106c494fda8f875fd6f754c1ea48..f4f4d4ba16bd3da691a25a2c8033040b1eb1b426 100644
+--- a/Libraries/LibRequests/RequestControlClient.h
++++ b/Libraries/LibRequests/RequestControlClient.h
+@@ -57,6 +57,7 @@ public:
+ 
+     Function<void(Vector<NetworkUsage>, u64 interval_microseconds)> on_network_usage;
+     Function<void(ByteString const& host, u16 port, ByteString const& fingerprint, CertificateError, ByteString const& details)> on_rejected_certificate;
++    Function<void(int client_id, Optional<u64> page_id, ByteString const& host, u16 port, Vector<ByteBuffer> const& ca_names, IPC::Reply<Vector<ByteBuffer>, Optional<IPC::File>>)> on_select_client_certificate;
+     Function<void(int client_id)> on_client_disconnected;
+     Function<String(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext)> on_retrieve_http_cookie;
+     Function<bool(int client_id, String const& host)> on_look_up_known_hsts_host;
+@@ -86,6 +87,7 @@ private:
+ 
+     virtual void network_usage(Vector<NetworkUsage> usage, u64 interval_microseconds) override;
+     virtual void rejected_certificate(ByteString host, u16 port, ByteString fingerprint, CertificateError, ByteString details) override;
++    virtual void select_client_certificate(int client_id, Optional<u64> page_id, ByteString host, u16 port, Vector<ByteBuffer> ca_names, IPC::Reply<Vector<ByteBuffer>, Optional<IPC::File>> reply) override;
+     virtual void client_disconnected(int client_id) override;
+     virtual void retrieve_http_cookie(int client_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context, bool wants_authorization, Optional<u64> authentication_entry_id, IPC::Reply<String, Optional<ByteString>, Optional<u64>> reply) override;
+     virtual void look_up_known_hsts_host(int client_id, String host, IPC::Reply<bool> reply) override;
+diff --git a/Libraries/LibWebView/Application.cpp b/Libraries/LibWebView/Application.cpp
+index dc490322f93e60194934fb26e815c4e3c1ad9b78..7960af7ccfff05f2abe7f5050fa4aec7828c1d47 100644
+--- a/Libraries/LibWebView/Application.cpp
++++ b/Libraries/LibWebView/Application.cpp
+@@ -4006,6 +4006,34 @@ void Application::configure_request_server_control_client(Requests::RequestContr
+         prompt_for_credentials(*view, session.release_nonnull(), partition_context->top_level_site, url, realm, move(reply));
+     };
+ 
++    control_client.on_select_client_certificate = [](int client_id, Optional<u64> page_id, ByteString const& host, u16 port, Vector<ByteBuffer> const& ca_names, IPC::Reply<Vector<ByteBuffer>, Optional<IPC::File>> reply) {
++        if (!the().on_select_client_certificate)
++            return reply({}, {});
++
++        Optional<u64> view_id;
++        bool client_is_of_a_process = false;
++        WebContentClient::for_each_client([&](WebContentClient& client) {
++            if (!client.request_server_site_bindings().has_client(client_id))
++                return IterationDecision::Continue;
++            client_is_of_a_process = true;
++            if (auto* page = page_id.has_value() ? client.page(Web::PageId { *page_id }) : nullptr) {
++                if (auto const* view = page->view_if_exists())
++                    view_id = view->owner_view_id().value_or(view->view_id());
++            }
++            return IterationDecision::Break;
++        });
++        if (!client_is_of_a_process) {
++            Application::request_server_manager().for_each_instance([&](RequestServerInstance& instance) {
++                if (!instance.has_navigation_client(client_id))
++                    return IterationDecision::Continue;
++                view_id = instance.navigation_client_performance_owner(client_id);
++                return IterationDecision::Break;
++            });
++        }
++
++        the().on_select_client_certificate(view_id, host, port, ca_names, move(reply));
++    };
++
+     control_client.on_store_url_credentials = [session_of_client](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, ByteString const& realm) {
+         auto session = session_of_client(client_id);
+         auto top_level_site = authentication_partition(partition_context);
+diff --git a/Libraries/LibWebView/Application.h b/Libraries/LibWebView/Application.h
+index 90353d0f94622d04cba2a7d43c265bb2cf89c121..2cfb9adca6d5a9c725d1b6749895b1fa9dcf555b 100644
+--- a/Libraries/LibWebView/Application.h
++++ b/Libraries/LibWebView/Application.h
+@@ -413,6 +413,8 @@ public:
+     Web::HTML::CrossProcessIdAllocator allocate_cross_process_id_allocator();
+     Web::HTML::CrossProcessId allocate_ui_process_cross_process_id();
+ 
++    Function<void(Optional<u64> view_id, ByteString const& host, u16 port, Vector<ByteBuffer> const& ca_names, IPC::Reply<Vector<ByteBuffer>, Optional<IPC::File>>)> on_select_client_certificate;
++
+     void reset_private_browsing_session();
+     void private_browsing_did_end(BrowsingSession&);
+ 
+diff --git a/Services/Hub/ConnectionFromUI.cpp b/Services/Hub/ConnectionFromUI.cpp
+index ccd8d002997f2ac00f7d037300cf3c8952414b6b..50d4626149b3a5cfa55f058cc33ea008b53bd976 100644
+--- a/Services/Hub/ConnectionFromUI.cpp
++++ b/Services/Hub/ConnectionFromUI.cpp
+@@ -62,6 +62,20 @@ ConnectionFromUI::ConnectionFromUI(FFI::Service const& service)
+     auto& browser_process = Application::the().browser_process();
+     browser_process.on_new_tab = [this](auto const& urls) { send<Messages::HubClient::AppOpenNewTab>(urls); };
+     browser_process.on_new_window = [this](auto const& urls, WebView::IsPrivate is_private) { send<Messages::HubClient::AppOpenNewWindow>(urls, is_private); };
++
++    Application::the().on_select_client_certificate = [this](Optional<u64> view_id, ByteString const& host, u16 port, Vector<ByteBuffer> const& ca_names, IPC::Reply<Vector<ByteBuffer>, Optional<IPC::File>> reply) {
++        struct PendingSelection : RefCounted<PendingSelection> {
++            IPC::ReplyScope scope;
++        };
++        auto pending = make_ref_counted<PendingSelection>();
++        reply.on_cancelled([pending] { pending->scope.close(); });
++        FFI::async_select_client_certificate(m_service, view_id, host, port, ca_names, pending->scope.track([pending, reply = move(reply)](IPC::ReplyOr<Messages::HubClient::SelectClientCertificateResponse> response) mutable {
++            if (response.is_error())
++                return reply({}, {});
++            auto value = response.release_value();
++            reply(value.take_certificate_chain_der(), value.take_signing_socket());
++        }));
++    };
+ }
+ 
+ ConnectionFromUI::~ConnectionFromUI()
+@@ -72,6 +86,7 @@ ConnectionFromUI::~ConnectionFromUI()
+     auto& browser_process = Application::the().browser_process();
+     browser_process.on_new_tab = nullptr;
+     browser_process.on_new_window = nullptr;
++    Application::the().on_select_client_certificate = nullptr;
+     WebView::ExtensionTabs::set_ui_window_request_handler({});
+     WebView::ExtensionPlaces::set_ui({});
+     m_extension_requests.cancel_all();
+diff --git a/Services/Hub/HubClient.ipc b/Services/Hub/HubClient.ipc
+index c16ee037c96491898263770eb9091fbb7c57560d..be8b21f877fe7bf2935542b5668948eee07ffc0d 100644
+--- a/Services/Hub/HubClient.ipc
++++ b/Services/Hub/HubClient.ipc
+@@ -524,6 +524,8 @@ endpoint HubClient
+     app_read_clipboard_item() => async (Web::Clipboard::SystemClipboardItem item)
+     app_ask_user_for_download_path(ByteString file) => async (Optional<ByteString> path)
+     app_did_handle_download_path() =|
++    // The server at host:port requested a TLS client certificate during handshake.
++    select_client_certificate(Optional<u64> view_id, ByteString host, u16 port, Vector<ByteBuffer> ca_names) => async (Vector<ByteBuffer> certificate_chain_der, Optional<IPC::File> signing_socket)
+     settings_changed(ByteString settings_json, u64 last_applied_change_id) =|
+     private_host_settings_forgotten() =|
+     web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private) =|
+diff --git a/Services/RequestServer/RequestServerControlClient.ipc b/Services/RequestServer/RequestServerControlClient.ipc
+index c1bb0627031ee4dfc8804bc0976bbb6730d4b0eb..dbe474898d7f7cc6d5a05e29ed8a162734daa771 100644
+--- a/Services/RequestServer/RequestServerControlClient.ipc
++++ b/Services/RequestServer/RequestServerControlClient.ipc
+@@ -79,6 +79,11 @@ endpoint RequestServerControlClient
+     // Details describe unnamed errors.
+     rejected_certificate(ByteString host, u16 port, ByteString fingerprint, Requests::CertificateError errors, ByteString details) =|
+ 
++    // The server at host:port requested a TLS client certificate during handshake.
++    // ca_names holds the DER-encoded X.500 Distinguished Names of acceptable CAs from CertificateRequest.
++    // Returns the certificate chain in DER (leaf first) and a Unix socket for private-key signing, or empty if none.
++    select_client_certificate(int client_id, Optional<u64> page_id, ByteString host, u16 port, Vector<ByteBuffer> ca_names) => async (Vector<ByteBuffer> certificate_chain_der, Optional<IPC::File> signing_socket)
++
+     network_usage(Vector<Requests::NetworkUsage> usage, u64 interval_microseconds) =|
+ 
+     // Sent once the disk cache's size settles after changing.
+diff --git a/UI/Qt/HubConnection.cpp b/UI/Qt/HubConnection.cpp
+index 30471c4602b9f71804ded5cf0c48f0b99c3a31b7..9d33a35099a099d216b158aefce11991770b3ec5 100644
+--- a/UI/Qt/HubConnection.cpp
++++ b/UI/Qt/HubConnection.cpp
+@@ -16,6 +16,7 @@
+ #include <LibWebView/NotificationBackend.h>
+ #include <UI/Qt/Application.h>
+ #include <UI/Qt/Bookmarks.h>
++#include <UI/Qt/ClientCertificate.h>
+ #include <UI/Qt/ExtensionInstall.h>
+ #include <UI/Qt/ExtensionPopover.h>
+ #include <UI/Qt/ExtensionSidePanel.h>
+@@ -503,6 +504,16 @@ void HubConnection::app_did_handle_download_path()
+         m_download_path_quit_lock.clear();
+ }
+ 
++void HubConnection::select_client_certificate(Optional<u64> view_id, ByteString host, u16 port, Vector<ByteBuffer> ca_names, IPC::Reply<Vector<ByteBuffer>, Optional<IPC::File>> reply)
++{
++    QWidget* parent = nullptr;
++    if (view_id.has_value())
++        parent = Application::the().window_of_view(*view_id);
++    if (!parent)
++        parent = Application::the().active_window_if_any();
++    Ladybird::select_client_certificate(parent, host, port, ca_names, move(reply));
++}
++
+ void HubConnection::download_added(Hub::DownloadState download)
+ {
+     RemoteDownloads::the().did_add(download);
+diff --git a/UI/Qt/HubConnection.h b/UI/Qt/HubConnection.h
+index d42eff92a5e9b376daf90473c81422dc2c56e852..6a40bd44772e3cc6c3af1c312138f8e190c0b0ef 100644
+--- a/UI/Qt/HubConnection.h
++++ b/UI/Qt/HubConnection.h
+@@ -153,6 +153,7 @@ private:
+     virtual void app_read_clipboard_item(IPC::Reply<Web::Clipboard::SystemClipboardItem> reply) override;
+     virtual void app_ask_user_for_download_path(ByteString file, IPC::Reply<Optional<ByteString>> reply) override;
+     virtual void app_did_handle_download_path() override;
++    virtual void select_client_certificate(Optional<u64> view_id, ByteString host, u16 port, Vector<ByteBuffer> ca_names, IPC::Reply<Vector<ByteBuffer>, Optional<IPC::File>> reply) override;
+     virtual void settings_changed(ByteString settings_json, u64 last_applied_change_id) override;
+     virtual void private_host_settings_forgotten() override;
+     virtual void web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private) override;

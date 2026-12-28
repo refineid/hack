@@ -1,0 +1,1447 @@
+From fab0fa519a290d62b3c859891fa17d6d1e36ddc4 Mon Sep 17 00:00:00 2001
+From: Petri Koistinen <petri.koistinen@iki.fi>
+Date: Mon, 28 Dec 2026 02:07:40 +0200
+Subject: [PATCH 1/3] UI/Qt: Add macOS Keychain and CryptoTokenKit client
+ certificate picker
+
+Add a generic macOS client-certificate selection and signing backend in
+the UI process using Security.framework. Enumerate identities from both
+kSecAttrAccessGroupToken (smart cards and persistent CryptoTokenKit
+tokens) and the default Keychain, filter by validity, key usage, and
+server CA DNs before touching private keys, present a themed CardDialog
+picker, and serve RSA/ECDSA signatures over a Unix socketpair so the
+sandboxed RequestServer process never needs Keychain or token access.
+---
+ UI/Qt/CMakeLists.txt            |    5 +-
+ UI/Qt/ClientCertificate.cpp     |   20 +
+ UI/Qt/ClientCertificate.h       |   22 +
+ UI/Qt/ClientCertificateMacOS.mm | 1335 +++++++++++++++++++++++++++++++
+ 4 files changed, 1381 insertions(+), 1 deletion(-)
+
+diff --git a/UI/Qt/CMakeLists.txt b/UI/Qt/CMakeLists.txt
+index a2ea4671474fc76896e5c1a572e9c5067c7c43a0..218cd45c063f53c3ae7c48059038ec89441f8adf 100644
+--- a/UI/Qt/CMakeLists.txt
++++ b/UI/Qt/CMakeLists.txt
+@@ -29,6 +29,7 @@ add_library(ladybird_impl STATIC
+     BrowserWindow.cpp
+     CardDialog.cpp
+     ChromeStyle.cpp
++    ClientCertificate.cpp
+     CompositorLayersWindow.cpp
+     ContextMenus.cpp
+     CrashReportReviewWidget.cpp
+@@ -175,6 +176,7 @@ if (APPLE)
+     target_sources(ladybird_impl PRIVATE
+         ApplicationIcon.mm
+         CaptureAuthorizerMacOS.mm
++        ClientCertificateMacOS.mm
+         Conversions.mm
+         DefaultBrowserMacOS.mm
+         DictionaryLookup.mm
+@@ -196,9 +198,10 @@ if (APPLE)
+         WebContentViewAccessibility.mm
+         WebContentViewMac.mm
+     )
+-    target_link_libraries(ladybird_impl PRIVATE Qt::GuiPrivate "-framework ApplicationServices" "-framework AVFoundation" "-framework Carbon" "-framework Cocoa" "-framework CoreServices" "-framework IOSurface" "-framework QuartzCore")
++    target_link_libraries(ladybird_impl PRIVATE Qt::GuiPrivate "-framework ApplicationServices" "-framework AVFoundation" "-framework Carbon" "-framework Cocoa" "-framework CoreServices" "-framework IOSurface" "-framework QuartzCore" "-framework Security")
+     set_source_files_properties(
+         CaptureAuthorizerMacOS.mm
++        ClientCertificateMacOS.mm
+         DefaultBrowserMacOS.mm
+         LadybirdAccessibilityElement.mm
+         PlatformColorsMac.mm
+diff --git a/UI/Qt/ClientCertificate.cpp b/UI/Qt/ClientCertificate.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e690e4c9a31875874fde04b9aa2ecf6c57738e9
+--- /dev/null
++++ b/UI/Qt/ClientCertificate.cpp
+@@ -0,0 +1,20 @@
++/*
++ * Copyright (c) 2026-present, the Ladybird developers.
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++#include <UI/Qt/ClientCertificate.h>
++
++#if !defined(AK_OS_MACOS)
++
++namespace Ladybird {
++
++void select_client_certificate(QWidget*, ByteString const&, u16, Vector<ByteBuffer> const&, IPC::Reply<Vector<ByteBuffer>, Optional<IPC::File>> reply)
++{
++    reply({}, {});
++}
++
++}
++
++#endif
+diff --git a/UI/Qt/ClientCertificate.h b/UI/Qt/ClientCertificate.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f5cfddd60109419a54433d8993453246f98ab3ff
+--- /dev/null
++++ b/UI/Qt/ClientCertificate.h
+@@ -0,0 +1,22 @@
++/*
++ * Copyright (c) 2026-present, the Ladybird developers.
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++#pragma once
++
++#include <AK/ByteBuffer.h>
++#include <AK/ByteString.h>
++#include <AK/Optional.h>
++#include <AK/Vector.h>
++#include <LibIPC/File.h>
++#include <LibIPC/Reply.h>
++
++class QWidget;
++
++namespace Ladybird {
++
++void select_client_certificate(QWidget* parent, ByteString const& host, u16 port, Vector<ByteBuffer> const& ca_names, IPC::Reply<Vector<ByteBuffer>, Optional<IPC::File>> reply);
++
++}
+diff --git a/UI/Qt/ClientCertificateMacOS.mm b/UI/Qt/ClientCertificateMacOS.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..41c3bec05f8fee6fccaf66674ad6f67e4ad7fbfe
+--- /dev/null
++++ b/UI/Qt/ClientCertificateMacOS.mm
+@@ -0,0 +1,1335 @@
++/*
++ * Copyright (c) 2026-present, the Ladybird developers.
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++#include <AK/ByteBuffer.h>
++#include <AK/ByteString.h>
++#include <AK/Format.h>
++#include <AK/HashTable.h>
++#include <AK/Optional.h>
++#include <AK/QuickSort.h>
++#include <AK/StringBuilder.h>
++#include <AK/Vector.h>
++#include <LibIPC/Connection.h>
++#include <LibIPC/File.h>
++#include <UI/Qt/CardDialog.h>
++#include <UI/Qt/ChromeStyle.h>
++#include <UI/Qt/ClientCertificate.h>
++#include <UI/Qt/Icon.h>
++#include <UI/Qt/StringUtils.h>
++#include <UI/Qt/Theme.h>
++
++#include <QFrame>
++#include <QHBoxLayout>
++#include <QKeyEvent>
++#include <QLabel>
++#include <QMouseEvent>
++#include <QPointer>
++#include <QPushButton>
++#include <QScrollArea>
++#include <QStyle>
++#include <QVBoxLayout>
++
++#import <CommonCrypto/CommonDigest.h>
++#import <Foundation/Foundation.h>
++#import <Security/Security.h>
++#import <dispatch/dispatch.h>
++
++#include <errno.h>
++#include <fcntl.h>
++#include <sys/socket.h>
++#include <time.h>
++#include <unistd.h>
++
++namespace Ladybird {
++
++namespace {
++
++// Wire algorithm identifiers shared with RequestServer's OpenSSL 3 client-certificate provider.
++enum SigningAlgorithmId : u32 {
++    ALG_ECDSA_SHA256 = 1,
++    ALG_ECDSA_SHA384 = 2,
++    ALG_ECDSA_SHA512 = 3,
++    ALG_ECDSA_SHA1 = 4,
++    ALG_RSA_PKCS1_SHA256 = 10,
++    ALG_RSA_PKCS1_SHA384 = 11,
++    ALG_RSA_PKCS1_SHA512 = 12,
++    ALG_RSA_PKCS1_SHA1 = 13,
++    ALG_RSA_PKCS1_MD5_SHA1 = 14,
++    ALG_RSA_PSS_SHA256 = 20,
++    ALG_RSA_PSS_SHA384 = 21,
++    ALG_RSA_PSS_SHA512 = 22,
++};
++
++constexpr size_t MAX_SIGN_REQUEST_SIZE = 16 * 1024 * 1024;
++
++// Minimal bounds-checked ASN.1 DER reader for X.509 certificate inspection and DN matching.
++struct DerElement {
++    u8 tag { 0 };
++    ReadonlyBytes content;
++    ReadonlyBytes full;
++};
++
++static Optional<DerElement> read_der_element(ReadonlyBytes& cursor)
++{
++    if (cursor.size() < 2)
++        return {};
++    u8 tag = cursor[0];
++    size_t offset = 1;
++    u8 len_byte = cursor[offset++];
++    size_t length = 0;
++    if ((len_byte & 0x80) == 0) {
++        length = len_byte;
++    } else {
++        size_t num_octets = len_byte & 0x7F;
++        if (num_octets == 0 || num_octets > sizeof(size_t) || offset + num_octets > cursor.size())
++            return {};
++        for (size_t i = 0; i < num_octets; ++i)
++            length = (length << 8) | cursor[offset++];
++    }
++    if (length > cursor.size() - offset)
++        return {};
++    auto full = cursor.slice(0, offset + length);
++    auto content = cursor.slice(offset, length);
++    cursor = cursor.slice(offset + length);
++    return DerElement { tag, content, full };
++}
++
++static bool oid_equals(ReadonlyBytes oid, ReadonlyBytes expected)
++{
++    return oid == expected;
++}
++
++// Common X.509 OIDs in DER value encoding (without tag/length).
++// 2.5.4.3 (CN)
++static constexpr u8 OID_COMMON_NAME[] = { 0x55, 0x04, 0x03 };
++// 2.5.4.10 (O)
++static constexpr u8 OID_ORGANIZATION[] = { 0x55, 0x04, 0x0A };
++// 2.5.29.15 (keyUsage)
++static constexpr u8 OID_KEY_USAGE[] = { 0x55, 0x1D, 0x0F };
++// 2.5.29.19 (basicConstraints)
++static constexpr u8 OID_BASIC_CONSTRAINTS[] = { 0x55, 0x1D, 0x13 };
++// 2.5.29.37 (extKeyUsage)
++static constexpr u8 OID_EXT_KEY_USAGE[] = { 0x55, 0x1D, 0x25 };
++// 1.3.6.1.5.5.7.3.2 (id-kp-clientAuth)
++static constexpr u8 OID_EKU_CLIENT_AUTH[] = { 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 };
++// 2.5.29.37.0 (anyExtendedKeyUsage)
++static constexpr u8 OID_EKU_ANY[] = { 0x55, 0x1D, 0x25, 0x00 };
++
++static ByteString decode_asn1_string(DerElement const& element)
++{
++    // BMPString (0x1E): UTF-16BE.
++    if (element.tag == 0x1E && (element.content.size() % 2) == 0) {
++        NSString* str = [[NSString alloc] initWithBytes:element.content.data()
++                                                 length:element.content.size()
++                                               encoding:NSUTF16BigEndianStringEncoding];
++        if (str)
++            return ByteString(str.UTF8String);
++    }
++    return ByteString(bit_cast<char const*>(element.content.data()), element.content.size());
++}
++
++static ByteString normalize_dn_value(ByteString const& raw)
++{
++    StringBuilder out;
++    bool prev_space = true;
++    for (size_t i = 0; i < raw.length(); ++i) {
++        unsigned char c = static_cast<unsigned char>(raw[i]);
++        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
++            if (!prev_space) {
++                out.append(' ');
++                prev_space = true;
++            }
++        } else {
++            if (c >= 'A' && c <= 'Z')
++                c = static_cast<unsigned char>(c - 'A' + 'a');
++            out.append(static_cast<char>(c));
++            prev_space = false;
++        }
++    }
++    auto s = out.to_byte_string();
++    while (!s.is_empty() && s[s.length() - 1] == ' ')
++        s = s.substring(0, s.length() - 1);
++    return s;
++}
++
++struct NormalizedRdnAttribute {
++    ByteBuffer oid;
++    ByteString value;
++
++    bool operator==(NormalizedRdnAttribute const& other) const = default;
++};
++
++static Optional<Vector<NormalizedRdnAttribute>> parse_normalized_dn(ReadonlyBytes dn_der)
++{
++    auto cursor = dn_der;
++    auto seq = read_der_element(cursor);
++    if (!seq.has_value() || seq->tag != 0x30)
++        return {};
++    Vector<NormalizedRdnAttribute> attrs;
++    auto seq_cursor = seq->content;
++    while (!seq_cursor.is_empty()) {
++        auto rdn_set = read_der_element(seq_cursor);
++        if (!rdn_set.has_value() || rdn_set->tag != 0x31)
++            return {};
++        auto set_cursor = rdn_set->content;
++        while (!set_cursor.is_empty()) {
++            auto atv = read_der_element(set_cursor);
++            if (!atv.has_value() || atv->tag != 0x30)
++                return {};
++            auto atv_cursor = atv->content;
++            auto oid = read_der_element(atv_cursor);
++            auto val = read_der_element(atv_cursor);
++            if (!oid.has_value() || oid->tag != 0x06 || !val.has_value())
++                return {};
++            auto oid_buf = ByteBuffer::copy(oid->content);
++            if (oid_buf.is_error())
++                return {};
++            attrs.append({ oid_buf.release_value(), normalize_dn_value(decode_asn1_string(*val)) });
++        }
++    }
++    return attrs;
++}
++
++static bool dn_matches(ReadonlyBytes a, ReadonlyBytes b)
++{
++    if (a == b)
++        return true;
++    auto na = parse_normalized_dn(a);
++    auto nb = parse_normalized_dn(b);
++    if (!na.has_value() || !nb.has_value() || na->size() != nb->size())
++        return false;
++    return *na == *nb;
++}
++
++static ByteString extract_dn_attribute(ReadonlyBytes dn_der, ReadonlyBytes target_oid)
++{
++    auto cursor = dn_der;
++    auto seq = read_der_element(cursor);
++    if (!seq.has_value() || seq->tag != 0x30)
++        return {};
++    auto seq_cursor = seq->content;
++    while (!seq_cursor.is_empty()) {
++        auto rdn_set = read_der_element(seq_cursor);
++        if (!rdn_set.has_value() || rdn_set->tag != 0x31)
++            break;
++        auto set_cursor = rdn_set->content;
++        while (!set_cursor.is_empty()) {
++            auto atv = read_der_element(set_cursor);
++            if (!atv.has_value() || atv->tag != 0x30)
++                break;
++            auto atv_cursor = atv->content;
++            auto oid = read_der_element(atv_cursor);
++            auto val = read_der_element(atv_cursor);
++            if (oid.has_value() && oid->tag == 0x06 && val.has_value() && oid_equals(oid->content, target_oid))
++                return decode_asn1_string(*val);
++        }
++    }
++    return {};
++}
++
++static Optional<time_t> parse_asn1_time(DerElement const& element, ByteString& formatted_date)
++{
++    auto s = ByteString(bit_cast<char const*>(element.content.data()), element.content.size());
++    struct tm tm_val {};
++    int year = 0;
++    size_t pos = 0;
++    auto read_digits = [&](size_t count) -> Optional<int> {
++        if (pos + count > s.length())
++            return {};
++        int value = 0;
++        for (size_t i = 0; i < count; ++i) {
++            char c = s[pos++];
++            if (c < '0' || c > '9')
++                return {};
++            value = value * 10 + (c - '0');
++        }
++        return value;
++    };
++
++    if (element.tag == 0x17) {
++        // UTCTime: YYMMDDHHMMSSZ
++        auto yy = read_digits(2);
++        if (!yy.has_value())
++            return {};
++        year = (*yy >= 50) ? (1900 + *yy) : (2000 + *yy);
++    } else if (element.tag == 0x18) {
++        // GeneralizedTime: YYYYMMDDHHMMSSZ
++        auto yyyy = read_digits(4);
++        if (!yyyy.has_value())
++            return {};
++        year = *yyyy;
++    } else {
++        return {};
++    }
++
++    auto mon = read_digits(2);
++    auto day = read_digits(2);
++    auto hour = read_digits(2);
++    auto min = read_digits(2);
++    auto sec = read_digits(2);
++    if (!mon.has_value() || !day.has_value() || !hour.has_value() || !min.has_value())
++        return {};
++
++    tm_val.tm_year = year - 1900;
++    tm_val.tm_mon = *mon - 1;
++    tm_val.tm_mday = *day;
++    tm_val.tm_hour = *hour;
++    tm_val.tm_min = *min;
++    tm_val.tm_sec = sec.value_or(0);
++
++    formatted_date = ByteString::formatted("{:04}-{:02}-{:02}", year, *mon, *day);
++    return timegm(&tm_val);
++}
++
++struct ParsedCertificateInfo {
++    ByteBuffer issuer_der;
++    ByteBuffer subject_der;
++    ByteString subject_cn;
++    ByteString subject_org;
++    ByteString issuer_cn;
++    ByteString issuer_org;
++    Optional<time_t> not_before;
++    Optional<time_t> not_after;
++    ByteString not_after_date;
++    bool has_key_usage { false };
++    bool has_digital_signature { false };
++    bool has_ext_key_usage { false };
++    bool has_client_auth_eku { false };
++    bool is_ca { false };
++};
++
++static Optional<ParsedCertificateInfo> parse_certificate_info(ReadonlyBytes cert_der)
++{
++    auto cursor = cert_der;
++    auto cert_seq = read_der_element(cursor);
++    if (!cert_seq.has_value() || cert_seq->tag != 0x30)
++        return {};
++    auto cert_cursor = cert_seq->content;
++    auto tbs = read_der_element(cert_cursor);
++    if (!tbs.has_value() || tbs->tag != 0x30)
++        return {};
++
++    auto tbs_cursor = tbs->content;
++    // Optional [0] version
++    if (!tbs_cursor.is_empty() && tbs_cursor[0] == 0xA0) {
++        if (!read_der_element(tbs_cursor).has_value())
++            return {};
++    }
++    // serialNumber, signature
++    if (!read_der_element(tbs_cursor).has_value())
++        return {};
++    if (!read_der_element(tbs_cursor).has_value())
++        return {};
++    // issuer
++    auto issuer = read_der_element(tbs_cursor);
++    if (!issuer.has_value() || issuer->tag != 0x30)
++        return {};
++    // validity
++    auto validity = read_der_element(tbs_cursor);
++    if (!validity.has_value() || validity->tag != 0x30)
++        return {};
++    // subject
++    auto subject = read_der_element(tbs_cursor);
++    if (!subject.has_value() || subject->tag != 0x30)
++        return {};
++    // subjectPublicKeyInfo
++    if (!read_der_element(tbs_cursor).has_value())
++        return {};
++
++    ParsedCertificateInfo info;
++    auto issuer_copy = ByteBuffer::copy(issuer->full);
++    auto subject_copy = ByteBuffer::copy(subject->full);
++    if (issuer_copy.is_error() || subject_copy.is_error())
++        return {};
++    info.issuer_der = issuer_copy.release_value();
++    info.subject_der = subject_copy.release_value();
++    info.subject_cn = extract_dn_attribute(info.subject_der.bytes(), OID_COMMON_NAME);
++    info.subject_org = extract_dn_attribute(info.subject_der.bytes(), OID_ORGANIZATION);
++    info.issuer_cn = extract_dn_attribute(info.issuer_der.bytes(), OID_COMMON_NAME);
++    info.issuer_org = extract_dn_attribute(info.issuer_der.bytes(), OID_ORGANIZATION);
++
++    auto val_cursor = validity->content;
++    if (auto nb = read_der_element(val_cursor); nb.has_value()) {
++        ByteString unused;
++        info.not_before = parse_asn1_time(*nb, unused);
++    }
++    if (auto na = read_der_element(val_cursor); na.has_value())
++        info.not_after = parse_asn1_time(*na, info.not_after_date);
++
++    // Optional fields in TBSCertificate: [1] issuerUniqueID, [2] subjectUniqueID, [3] extensions
++    while (!tbs_cursor.is_empty()) {
++        auto field = read_der_element(tbs_cursor);
++        if (!field.has_value())
++            break;
++        if (field->tag != 0xA3)
++            continue;
++        auto ext_wrapper = field->content;
++        auto exts_seq = read_der_element(ext_wrapper);
++        if (!exts_seq.has_value() || exts_seq->tag != 0x30)
++            break;
++        auto exts_cursor = exts_seq->content;
++        while (!exts_cursor.is_empty()) {
++            auto ext = read_der_element(exts_cursor);
++            if (!ext.has_value() || ext->tag != 0x30)
++                break;
++            auto ext_cursor = ext->content;
++            auto oid = read_der_element(ext_cursor);
++            if (!oid.has_value() || oid->tag != 0x06)
++                continue;
++            auto next = read_der_element(ext_cursor);
++            if (!next.has_value())
++                continue;
++            // Optional critical BOOLEAN (0x01)
++            if (next->tag == 0x01) {
++                next = read_der_element(ext_cursor);
++                if (!next.has_value())
++                    continue;
++            }
++            if (next->tag != 0x04) // OCTET STRING extnValue
++                continue;
++            auto val_bytes = next->content;
++            if (oid_equals(oid->content, OID_KEY_USAGE)) {
++                info.has_key_usage = true;
++                auto bs = read_der_element(val_bytes);
++                if (bs.has_value() && bs->tag == 0x03 && bs->content.size() >= 2) {
++                    // Bit 0 (digitalSignature) is MSB (0x80) of the first bit-string byte.
++                    info.has_digital_signature = (bs->content[1] & 0x80) != 0;
++                }
++            } else if (oid_equals(oid->content, OID_EXT_KEY_USAGE)) {
++                info.has_ext_key_usage = true;
++                auto eku_seq = read_der_element(val_bytes);
++                if (eku_seq.has_value() && eku_seq->tag == 0x30) {
++                    auto eku_cursor = eku_seq->content;
++                    while (!eku_cursor.is_empty()) {
++                        auto eku_oid = read_der_element(eku_cursor);
++                        if (!eku_oid.has_value())
++                            break;
++                        if (eku_oid->tag == 0x06
++                            && (oid_equals(eku_oid->content, OID_EKU_CLIENT_AUTH)
++                                || oid_equals(eku_oid->content, OID_EKU_ANY))) {
++                            info.has_client_auth_eku = true;
++                        }
++                    }
++                }
++            } else if (oid_equals(oid->content, OID_BASIC_CONSTRAINTS)) {
++                auto bc_seq = read_der_element(val_bytes);
++                if (bc_seq.has_value() && bc_seq->tag == 0x30) {
++                    auto bc_cursor = bc_seq->content;
++                    if (auto ca_bool = read_der_element(bc_cursor);
++                        ca_bool.has_value() && ca_bool->tag == 0x01 && !ca_bool->content.is_empty()) {
++                        info.is_ca = ca_bool->content[0] != 0;
++                    }
++                }
++            }
++        }
++    }
++
++    return info;
++}
++
++static bool key_supports_any_tls_signature(SecKeyRef key)
++{
++    SecKeyAlgorithm const candidates[] = {
++        kSecKeyAlgorithmECDSASignatureMessageX962SHA256,
++        kSecKeyAlgorithmECDSASignatureDigestX962SHA256,
++        kSecKeyAlgorithmECDSASignatureMessageX962SHA384,
++        kSecKeyAlgorithmECDSASignatureDigestX962SHA384,
++        kSecKeyAlgorithmECDSASignatureMessageX962SHA512,
++        kSecKeyAlgorithmECDSASignatureDigestX962SHA512,
++        kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA256,
++        kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA256,
++        kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA384,
++        kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA384,
++        kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA512,
++        kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA512,
++        kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA1,
++        kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA1,
++        kSecKeyAlgorithmRSASignatureMessagePSSSHA256,
++        kSecKeyAlgorithmRSASignatureDigestPSSSHA256,
++        kSecKeyAlgorithmRSASignatureMessagePSSSHA384,
++        kSecKeyAlgorithmRSASignatureDigestPSSSHA384,
++        kSecKeyAlgorithmRSASignatureMessagePSSSHA512,
++        kSecKeyAlgorithmRSASignatureDigestPSSSHA512,
++    };
++    for (SecKeyAlgorithm alg : candidates) {
++        if (SecKeyIsAlgorithmSupported(key, kSecKeyOperationTypeSign, alg))
++            return true;
++    }
++    return false;
++}
++
++static NSData* sign_with_sec_key(SecKeyRef key, u32 alg_id, NSData* message_data)
++{
++    SecKeyAlgorithm message_alg = nullptr;
++    SecKeyAlgorithm digest_alg = nullptr;
++    enum class HashKind {
++        None,
++        SHA1,
++        SHA256,
++        SHA384,
++        SHA512,
++        MD5SHA1,
++    };
++    HashKind hash_kind = HashKind::None;
++
++    switch (alg_id) {
++    case ALG_ECDSA_SHA256:
++        message_alg = kSecKeyAlgorithmECDSASignatureMessageX962SHA256;
++        digest_alg = kSecKeyAlgorithmECDSASignatureDigestX962SHA256;
++        hash_kind = HashKind::SHA256;
++        break;
++    case ALG_ECDSA_SHA384:
++        message_alg = kSecKeyAlgorithmECDSASignatureMessageX962SHA384;
++        digest_alg = kSecKeyAlgorithmECDSASignatureDigestX962SHA384;
++        hash_kind = HashKind::SHA384;
++        break;
++    case ALG_ECDSA_SHA512:
++        message_alg = kSecKeyAlgorithmECDSASignatureMessageX962SHA512;
++        digest_alg = kSecKeyAlgorithmECDSASignatureDigestX962SHA512;
++        hash_kind = HashKind::SHA512;
++        break;
++    case ALG_ECDSA_SHA1:
++        message_alg = kSecKeyAlgorithmECDSASignatureMessageX962SHA1;
++        digest_alg = kSecKeyAlgorithmECDSASignatureDigestX962SHA1;
++        hash_kind = HashKind::SHA1;
++        break;
++    case ALG_RSA_PKCS1_SHA256:
++        message_alg = kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA256;
++        digest_alg = kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA256;
++        hash_kind = HashKind::SHA256;
++        break;
++    case ALG_RSA_PKCS1_SHA384:
++        message_alg = kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA384;
++        digest_alg = kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA384;
++        hash_kind = HashKind::SHA384;
++        break;
++    case ALG_RSA_PKCS1_SHA512:
++        message_alg = kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA512;
++        digest_alg = kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA512;
++        hash_kind = HashKind::SHA512;
++        break;
++    case ALG_RSA_PKCS1_SHA1:
++        message_alg = kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA1;
++        digest_alg = kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA1;
++        hash_kind = HashKind::SHA1;
++        break;
++    case ALG_RSA_PKCS1_MD5_SHA1:
++        digest_alg = kSecKeyAlgorithmRSASignatureDigestPKCS1v15Raw;
++        hash_kind = HashKind::MD5SHA1;
++        break;
++    case ALG_RSA_PSS_SHA256:
++        message_alg = kSecKeyAlgorithmRSASignatureMessagePSSSHA256;
++        digest_alg = kSecKeyAlgorithmRSASignatureDigestPSSSHA256;
++        hash_kind = HashKind::SHA256;
++        break;
++    case ALG_RSA_PSS_SHA384:
++        message_alg = kSecKeyAlgorithmRSASignatureMessagePSSSHA384;
++        digest_alg = kSecKeyAlgorithmRSASignatureDigestPSSSHA384;
++        hash_kind = HashKind::SHA384;
++        break;
++    case ALG_RSA_PSS_SHA512:
++        message_alg = kSecKeyAlgorithmRSASignatureMessagePSSSHA512;
++        digest_alg = kSecKeyAlgorithmRSASignatureDigestPSSSHA512;
++        hash_kind = HashKind::SHA512;
++        break;
++    default:
++        warnln("ClientCertificate: Unsupported signing algorithm ID {}", alg_id);
++        return nil;
++    }
++
++    CFErrorRef cf_error = nullptr;
++    if (message_alg && SecKeyIsAlgorithmSupported(key, kSecKeyOperationTypeSign, message_alg)) {
++        NSData* signature = (__bridge_transfer NSData*)SecKeyCreateSignature(
++            key, message_alg, (__bridge CFDataRef)message_data, &cf_error);
++        if (signature)
++            return signature;
++        if (cf_error) {
++            NSError* err = (__bridge_transfer NSError*)cf_error;
++            warnln("ClientCertificate: SecKeyCreateSignature(message alg={}) failed: {}", alg_id, err.localizedDescription.UTF8String);
++        }
++        return nil;
++    }
++
++    if (digest_alg && SecKeyIsAlgorithmSupported(key, kSecKeyOperationTypeSign, digest_alg)) {
++        NSData* digest_data = nil;
++        switch (hash_kind) {
++        case HashKind::SHA1: {
++            u8 buf[CC_SHA1_DIGEST_LENGTH];
++            CC_SHA1(message_data.bytes, static_cast<CC_LONG>(message_data.length), buf);
++            digest_data = [NSData dataWithBytes:buf length:sizeof(buf)];
++            break;
++        }
++        case HashKind::SHA256: {
++            u8 buf[CC_SHA256_DIGEST_LENGTH];
++            CC_SHA256(message_data.bytes, static_cast<CC_LONG>(message_data.length), buf);
++            digest_data = [NSData dataWithBytes:buf length:sizeof(buf)];
++            break;
++        }
++        case HashKind::SHA384: {
++            u8 buf[CC_SHA384_DIGEST_LENGTH];
++            CC_SHA384(message_data.bytes, static_cast<CC_LONG>(message_data.length), buf);
++            digest_data = [NSData dataWithBytes:buf length:sizeof(buf)];
++            break;
++        }
++        case HashKind::SHA512: {
++            u8 buf[CC_SHA512_DIGEST_LENGTH];
++            CC_SHA512(message_data.bytes, static_cast<CC_LONG>(message_data.length), buf);
++            digest_data = [NSData dataWithBytes:buf length:sizeof(buf)];
++            break;
++        }
++        case HashKind::MD5SHA1: {
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++            u8 buf[CC_MD5_DIGEST_LENGTH + CC_SHA1_DIGEST_LENGTH];
++            CC_MD5(message_data.bytes, static_cast<CC_LONG>(message_data.length), buf);
++            CC_SHA1(message_data.bytes, static_cast<CC_LONG>(message_data.length), buf + CC_MD5_DIGEST_LENGTH);
++            digest_data = [NSData dataWithBytes:buf length:sizeof(buf)];
++#pragma clang diagnostic pop
++            break;
++        }
++        case HashKind::None:
++            break;
++        }
++        if (!digest_data)
++            return nil;
++
++        NSData* signature = (__bridge_transfer NSData*)SecKeyCreateSignature(
++            key, digest_alg, (__bridge CFDataRef)digest_data, &cf_error);
++        if (signature)
++            return signature;
++        if (cf_error) {
++            NSError* err = (__bridge_transfer NSError*)cf_error;
++            warnln("ClientCertificate: SecKeyCreateSignature(digest alg={}) failed: {}", alg_id, err.localizedDescription.UTF8String);
++        }
++        return nil;
++    }
++
++    warnln("ClientCertificate: Key does not support signing algorithm ID {}", alg_id);
++    return nil;
++}
++
++static bool read_exact(int fd, u8* buffer, size_t length)
++{
++    size_t offset = 0;
++    while (offset < length) {
++        ssize_t n = ::read(fd, buffer + offset, length - offset);
++        if (n < 0) {
++            if (errno == EINTR)
++                continue;
++            return false;
++        }
++        if (n == 0)
++            return false;
++        offset += static_cast<size_t>(n);
++    }
++    return true;
++}
++
++static bool write_all(int fd, u8 const* buffer, size_t length)
++{
++    size_t offset = 0;
++    while (offset < length) {
++        ssize_t n = ::write(fd, buffer + offset, length - offset);
++        if (n < 0) {
++            if (errno == EINTR)
++                continue;
++            return false;
++        }
++        offset += static_cast<size_t>(n);
++    }
++    return true;
++}
++
++static Optional<IPC::File> start_signing_worker(id identity_obj, id key_obj)
++{
++    int fds[2] = { -1, -1 };
++    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
++        warnln("ClientCertificate: socketpair() failed: {}", strerror(errno));
++        return {};
++    }
++
++    for (int fd : fds) {
++        int flags = ::fcntl(fd, F_GETFD, 0);
++        if (flags >= 0)
++            ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
++        int one = 1;
++        ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
++    }
++
++    int worker_fd = fds[0];
++    int peer_fd = fds[1];
++
++    // Retain both identity and key for the lifetime of the signing worker.
++    id retained_identity = identity_obj;
++    id retained_key = key_obj;
++
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++        @autoreleasepool {
++            SecKeyRef sec_key = (__bridge SecKeyRef)retained_key;
++            (void)retained_identity;
++
++            while (true) {
++                u8 header[8];
++                if (!read_exact(worker_fd, header, sizeof(header)))
++                    break;
++
++                u32 alg_id = static_cast<u32>(header[0])
++                    | (static_cast<u32>(header[1]) << 8)
++                    | (static_cast<u32>(header[2]) << 16)
++                    | (static_cast<u32>(header[3]) << 24);
++                u32 data_len = static_cast<u32>(header[4])
++                    | (static_cast<u32>(header[5]) << 8)
++                    | (static_cast<u32>(header[6]) << 16)
++                    | (static_cast<u32>(header[7]) << 24);
++
++                if (data_len > MAX_SIGN_REQUEST_SIZE)
++                    break;
++
++                NSMutableData* message_data = [NSMutableData dataWithLength:data_len];
++                if (data_len > 0 && !read_exact(worker_fd, static_cast<u8*>(message_data.mutableBytes), data_len))
++                    break;
++
++                NSData* signature = nil;
++                @autoreleasepool {
++                    signature = sign_with_sec_key(sec_key, alg_id, message_data);
++                }
++
++                if (signature && signature.length <= MAX_SIGN_REQUEST_SIZE) {
++                    u32 sig_len = static_cast<u32>(signature.length);
++                    u8 resp_header[5] = {
++                        0,
++                        static_cast<u8>(sig_len & 0xFF),
++                        static_cast<u8>((sig_len >> 8) & 0xFF),
++                        static_cast<u8>((sig_len >> 16) & 0xFF),
++                        static_cast<u8>((sig_len >> 24) & 0xFF),
++                    };
++                    if (!write_all(worker_fd, resp_header, sizeof(resp_header)))
++                        break;
++                    if (sig_len > 0 && !write_all(worker_fd, static_cast<u8 const*>(signature.bytes), sig_len))
++                        break;
++                } else {
++                    u8 resp_header[5] = { 1, 0, 0, 0, 0 };
++                    if (!write_all(worker_fd, resp_header, sizeof(resp_header)))
++                        break;
++                }
++            }
++
++            ::close(worker_fd);
++        }
++    });
++
++    return IPC::File::adopt_fd(peer_fd);
++}
++
++struct CandidateIdentity {
++    id identity_obj { nil };
++    id key_obj { nil };
++    Vector<ByteBuffer> certificate_chain_der;
++    ByteString display_name;
++    ByteString issuer_name;
++    ByteString valid_until;
++    bool is_hardware_token { false };
++    bool is_preferred { false };
++};
++
++static Vector<CandidateIdentity> find_matching_identities(ByteString const& host, u16 port, Vector<ByteBuffer> const& ca_names)
++{
++    Vector<CandidateIdentity> results;
++    @autoreleasepool {
++        // Check if the user has a preferred identity registered for this host in Keychain.
++        ByteBuffer preferred_leaf_der;
++        {
++            auto uri = (port == 443)
++                ? ByteString::formatted("https://{}", host)
++                : ByteString::formatted("https://{}:{}", host, port);
++            NSString* uri_str = [NSString stringWithUTF8String:uri.characters()];
++            SecIdentityRef preferred = SecIdentityCopyPreferred((__bridge CFStringRef)uri_str, nullptr, nullptr);
++            if (preferred) {
++                SecCertificateRef pref_cert = nullptr;
++                if (SecIdentityCopyCertificate(preferred, &pref_cert) == errSecSuccess && pref_cert) {
++                    NSData* der = (__bridge_transfer NSData*)SecCertificateCopyData(pref_cert);
++                    if (der) {
++                        if (auto copied = ByteBuffer::copy(der.bytes, der.length); !copied.is_error())
++                            preferred_leaf_der = copied.release_value();
++                    }
++                    CFRelease(pref_cert);
++                }
++                CFRelease(preferred);
++            }
++        }
++
++        // Query both the CryptoTokenKit token access group (smart cards and persistent CTK tokens)
++        // and the standard Keychain, deduplicating by leaf certificate DER.
++        NSArray<NSDictionary*>* queries = @[
++            @{
++                (__bridge id)kSecClass : (__bridge id)kSecClassIdentity,
++                (__bridge id)kSecAttrAccessGroup : (__bridge id)kSecAttrAccessGroupToken,
++                (__bridge id)kSecMatchLimit : (__bridge id)kSecMatchLimitAll,
++                (__bridge id)kSecReturnRef : @YES,
++                (__bridge id)kSecReturnAttributes : @YES,
++            },
++            @{
++                (__bridge id)kSecClass : (__bridge id)kSecClassIdentity,
++                (__bridge id)kSecMatchLimit : (__bridge id)kSecMatchLimitAll,
++                (__bridge id)kSecReturnRef : @YES,
++                (__bridge id)kSecReturnAttributes : @YES,
++            },
++        ];
++
++        Vector<ByteBuffer> seen_leaf_ders;
++        time_t now = ::time(nullptr);
++
++        for (NSUInteger q_idx = 0; q_idx < queries.count; ++q_idx) {
++            NSDictionary* query = queries[q_idx];
++            bool from_token_group = (q_idx == 0);
++            CFTypeRef raw_result = nullptr;
++            OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &raw_result);
++            if (status != errSecSuccess || !raw_result)
++                continue;
++
++            NSArray* items = (__bridge_transfer NSArray*)raw_result;
++            if (![items isKindOfClass:[NSArray class]])
++                continue;
++
++            for (id item in items) {
++                if (![item isKindOfClass:[NSDictionary class]])
++                    continue;
++                NSDictionary* dict = (NSDictionary*)item;
++                id identity_obj = dict[(__bridge id)kSecValueRef];
++                if (!identity_obj)
++                    continue;
++                SecIdentityRef identity = (__bridge SecIdentityRef)identity_obj;
++
++                SecCertificateRef cert = nullptr;
++                if (SecIdentityCopyCertificate(identity, &cert) != errSecSuccess || !cert)
++                    continue;
++
++                NSData* leaf_nsdata = (__bridge_transfer NSData*)SecCertificateCopyData(cert);
++                NSString* summary_ns = (__bridge_transfer NSString*)SecCertificateCopySubjectSummary(cert);
++                if (!leaf_nsdata || leaf_nsdata.length == 0) {
++                    CFRelease(cert);
++                    continue;
++                }
++
++                auto leaf_der_or_err = ByteBuffer::copy(leaf_nsdata.bytes, leaf_nsdata.length);
++                if (leaf_der_or_err.is_error()) {
++                    CFRelease(cert);
++                    continue;
++                }
++                auto leaf_der = leaf_der_or_err.release_value();
++
++                bool already_seen = false;
++                for (auto const& existing : seen_leaf_ders) {
++                    if (existing == leaf_der) {
++                        already_seen = true;
++                        break;
++                    }
++                }
++                if (already_seen) {
++                    CFRelease(cert);
++                    continue;
++                }
++
++                auto parsed = parse_certificate_info(leaf_der.bytes());
++                if (!parsed.has_value()) {
++                    CFRelease(cert);
++                    continue;
++                }
++
++                // Filter out CA certificates, expired/not-yet-valid certificates, and non-authentication certificates
++                // (such as signature-only certificates carrying only nonRepudiation).
++                if (parsed->is_ca) {
++                    CFRelease(cert);
++                    continue;
++                }
++                if (parsed->not_before.has_value() && now < *parsed->not_before) {
++                    CFRelease(cert);
++                    continue;
++                }
++                if (parsed->not_after.has_value() && now > *parsed->not_after) {
++                    CFRelease(cert);
++                    continue;
++                }
++                if (parsed->has_key_usage && !parsed->has_digital_signature) {
++                    CFRelease(cert);
++                    continue;
++                }
++                if (parsed->has_ext_key_usage && !parsed->has_client_auth_eku) {
++                    CFRelease(cert);
++                    continue;
++                }
++
++                // Build certificate chain via SecTrust to both match intermediate/root CAs against the server's
++                // CertificateRequest ca_names and supply intermediate certificates in the TLS handshake.
++                Vector<ByteBuffer> full_chain_der;
++                full_chain_der.append(leaf_der);
++
++                SecPolicyRef policy = SecPolicyCreateBasicX509();
++                SecTrustRef trust = nullptr;
++                if (policy && SecTrustCreateWithCertificates(cert, policy, &trust) == errSecSuccess && trust) {
++                    (void)SecTrustEvaluateWithError(trust, nullptr);
++                    NSArray* chain = (__bridge_transfer NSArray*)SecTrustCopyCertificateChain(trust);
++                    if ([chain isKindOfClass:[NSArray class]]) {
++                        for (NSUInteger i = 1; i < chain.count; ++i) {
++                            SecCertificateRef chain_cert = (__bridge SecCertificateRef)chain[i];
++                            NSData* chain_data = (__bridge_transfer NSData*)SecCertificateCopyData(chain_cert);
++                            if (chain_data && chain_data.length > 0) {
++                                if (auto copied = ByteBuffer::copy(chain_data.bytes, chain_data.length); !copied.is_error())
++                                    full_chain_der.append(copied.release_value());
++                            }
++                        }
++                    }
++                    CFRelease(trust);
++                }
++                if (policy)
++                    CFRelease(policy);
++                CFRelease(cert);
++
++                // Match against server's accepted CA DNs (empty list accepts any valid client certificate)
++                // before accessing private keys so unrelated Keychain items are not touched.
++                if (!ca_names.is_empty()) {
++                    bool matches_ca = false;
++                    for (size_t idx = 0; idx < full_chain_der.size() && !matches_ca; ++idx) {
++                        auto chain_info = (idx == 0) ? parsed : parse_certificate_info(full_chain_der[idx].bytes());
++                        if (!chain_info.has_value())
++                            continue;
++                        for (auto const& ca_dn : ca_names) {
++                            if (dn_matches(chain_info->issuer_der.bytes(), ca_dn.bytes())
++                                || (idx > 0 && dn_matches(chain_info->subject_der.bytes(), ca_dn.bytes()))) {
++                                matches_ca = true;
++                                break;
++                            }
++                        }
++                    }
++                    if (!matches_ca)
++                        continue;
++                }
++
++                SecKeyRef private_key = nullptr;
++                if (SecIdentityCopyPrivateKey(identity, &private_key) != errSecSuccess || !private_key)
++                    continue;
++                id key_obj = (__bridge_transfer id)private_key;
++
++                if (!key_supports_any_tls_signature((__bridge SecKeyRef)key_obj))
++                    continue;
++
++                // Prepare chain to send to TLS server: leaf + intermediates (omit self-signed root).
++                Vector<ByteBuffer> send_chain_der;
++                send_chain_der.append(full_chain_der[0]);
++                for (size_t idx = 1; idx < full_chain_der.size(); ++idx) {
++                    auto chain_info = parse_certificate_info(full_chain_der[idx].bytes());
++                    if (chain_info.has_value() && chain_info->subject_der == chain_info->issuer_der)
++                        continue;
++                    send_chain_der.append(full_chain_der[idx]);
++                }
++
++                seen_leaf_ders.append(leaf_der);
++
++                NSString* token_id = dict[(__bridge id)kSecAttrTokenID];
++                bool is_hardware_token = from_token_group || ([token_id isKindOfClass:[NSString class]] && token_id.length > 0);
++
++                ByteString display_name = parsed->subject_cn;
++                if (display_name.is_empty() && summary_ns)
++                    display_name = ByteString(summary_ns.UTF8String);
++                if (display_name.is_empty())
++                    display_name = "Unnamed Certificate"sv;
++
++                ByteString issuer_name = !parsed->issuer_cn.is_empty() ? parsed->issuer_cn : parsed->issuer_org;
++                if (issuer_name.is_empty())
++                    issuer_name = "Unknown Issuer"sv;
++
++                bool is_preferred = !preferred_leaf_der.is_empty() && leaf_der == preferred_leaf_der;
++
++                results.append(CandidateIdentity {
++                    .identity_obj = identity_obj,
++                    .key_obj = key_obj,
++                    .certificate_chain_der = move(send_chain_der),
++                    .display_name = move(display_name),
++                    .issuer_name = move(issuer_name),
++                    .valid_until = parsed->not_after_date,
++                    .is_hardware_token = is_hardware_token,
++                    .is_preferred = is_preferred,
++                });
++            }
++        }
++    }
++
++    quick_sort(results, [](CandidateIdentity const& a, CandidateIdentity const& b) {
++        if (a.is_preferred != b.is_preferred)
++            return a.is_preferred;
++        if (a.is_hardware_token != b.is_hardware_token)
++            return a.is_hardware_token;
++        return a.display_name < b.display_name;
++    });
++
++    return results;
++}
++
++static QString rgba_css(QColor const& color)
++{
++    return QStringLiteral("rgba(%1, %2, %3, %4)")
++        .arg(color.red())
++        .arg(color.green())
++        .arg(color.blue())
++        .arg(color.alphaF(), 0, 'f', 3);
++}
++
++class CertificateRow final : public QFrame {
++public:
++    CertificateRow(
++        CandidateIdentity const& candidate,
++        Function<void()> on_click,
++        Function<void()> on_double_click,
++        QWidget* parent)
++        : QFrame(parent)
++        , m_is_hardware_token(candidate.is_hardware_token)
++        , m_on_click(AK::move(on_click))
++        , m_on_double_click(AK::move(on_double_click))
++    {
++        setObjectName(QStringLiteral("LadybirdClientCertificateRow"));
++        setCursor(Qt::PointingHandCursor);
++        setAttribute(Qt::WA_Hover);
++
++        auto* row_layout = new QHBoxLayout(this);
++        row_layout->setContentsMargins(12, 10, 12, 10);
++        row_layout->setSpacing(12);
++
++        m_icon_tile = new QLabel(this);
++        m_icon_tile->setObjectName(QStringLiteral("LadybirdClientCertificateIcon"));
++        m_icon_tile->setFixedSize(34, 34);
++        m_icon_tile->setAlignment(Qt::AlignCenter);
++        row_layout->addWidget(m_icon_tile, 0, Qt::AlignTop);
++
++        auto* text_col = new QVBoxLayout;
++        text_col->setContentsMargins(0, 0, 0, 0);
++        text_col->setSpacing(2);
++
++        auto* title_row = new QHBoxLayout;
++        title_row->setContentsMargins(0, 0, 0, 0);
++        title_row->setSpacing(8);
++
++        auto* name_label = new QLabel(qstring_from_ak_string(candidate.display_name), this);
++        name_label->setObjectName(QStringLiteral("LadybirdClientCertificateName"));
++        name_label->setTextFormat(Qt::PlainText);
++        name_label->setWordWrap(true);
++        title_row->addWidget(name_label, 1);
++
++        if (candidate.is_hardware_token) {
++            auto* badge = new QLabel(QStringLiteral("Smart card"), this);
++            badge->setObjectName(QStringLiteral("LadybirdClientCertificateBadge"));
++            badge->setTextFormat(Qt::PlainText);
++            badge->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
++            title_row->addWidget(badge, 0, Qt::AlignVCenter);
++        }
++        text_col->addLayout(title_row);
++
++        auto* issuer_label = new QLabel(qstring_from_ak_string(candidate.issuer_name), this);
++        issuer_label->setObjectName(QStringLiteral("LadybirdClientCertificateMeta"));
++        issuer_label->setTextFormat(Qt::PlainText);
++        issuer_label->setWordWrap(true);
++        text_col->addWidget(issuer_label);
++
++        if (!candidate.valid_until.is_empty()) {
++            auto* valid_label = new QLabel(
++                QStringLiteral("Expires %1").arg(qstring_from_ak_string(candidate.valid_until)), this);
++            valid_label->setObjectName(QStringLiteral("LadybirdClientCertificateExpiry"));
++            valid_label->setTextFormat(Qt::PlainText);
++            text_col->addWidget(valid_label);
++        }
++
++        row_layout->addLayout(text_col, 1);
++
++        m_check_icon = new QLabel(this);
++        m_check_icon->setFixedSize(18, 18);
++        m_check_icon->setAlignment(Qt::AlignCenter);
++        row_layout->addWidget(m_check_icon, 0, Qt::AlignVCenter);
++
++        update_icons();
++    }
++
++    void set_selected(bool selected)
++    {
++        if (m_selected == selected)
++            return;
++        m_selected = selected;
++        setProperty("selected", selected);
++        style()->unpolish(this);
++        style()->polish(this);
++        update_icons();
++    }
++
++    void update_icons()
++    {
++        auto const& panel = Theme::panel();
++        auto icon_kind = m_is_hardware_token ? ChromeIcon::SecurityKey : ChromeIcon::Person;
++        auto icon_color = m_selected ? Theme::accent() : panel.body;
++        m_icon_tile->setPixmap(create_chrome_icon(icon_kind, icon_color).pixmap(QSize(18, 18), devicePixelRatioF()));
++        if (m_selected)
++            m_check_icon->setPixmap(create_chrome_icon(ChromeIcon::CheckCircle, Theme::accent()).pixmap(QSize(18, 18), devicePixelRatioF()));
++        else
++            m_check_icon->clear();
++    }
++
++protected:
++    virtual void mousePressEvent(QMouseEvent* event) override
++    {
++        if (event->button() == Qt::LeftButton && m_on_click)
++            m_on_click();
++        QFrame::mousePressEvent(event);
++    }
++
++    virtual void mouseDoubleClickEvent(QMouseEvent* event) override
++    {
++        if (event->button() == Qt::LeftButton && m_on_double_click)
++            m_on_double_click();
++        QFrame::mouseDoubleClickEvent(event);
++    }
++
++private:
++    bool m_is_hardware_token { false };
++    bool m_selected { false };
++    QLabel* m_icon_tile { nullptr };
++    QLabel* m_check_icon { nullptr };
++    Function<void()> m_on_click;
++    Function<void()> m_on_double_click;
++};
++
++class ClientCertificateDialog final : public CardDialog {
++public:
++    ClientCertificateDialog(
++        QWidget* parent,
++        ByteString const& host,
++        u16 port,
++        Vector<CandidateIdentity> candidates,
++        IPC::Reply<Vector<ByteBuffer>, Optional<IPC::File>> reply)
++        : CardDialog(parent, QStringLiteral("Select a Certificate"), QStringLiteral("Select a certificate"))
++        , m_candidates(AK::move(candidates))
++        , m_reply(AK::move(reply))
++    {
++        auto origin_label = (port == 443)
++            ? qstring_from_ak_string(host)
++            : QStringLiteral("%1:%2").arg(qstring_from_ak_string(host)).arg(port);
++        add_subtitle(origin_label);
++
++        auto* rows_container = new QWidget(&card());
++        rows_container->setObjectName(QStringLiteral("LadybirdClientCertificateRows"));
++        auto* rows_layout = new QVBoxLayout(rows_container);
++        rows_layout->setContentsMargins(0, 0, 0, 0);
++        rows_layout->setSpacing(8);
++
++        for (size_t i = 0; i < m_candidates.size(); ++i) {
++            auto* row = new CertificateRow(
++                m_candidates[i],
++                [this, i] { select_row(i); },
++                [this, i] {
++                    select_row(i);
++                    accept_selected();
++                },
++                rows_container);
++            m_rows.append(row);
++            rows_layout->addWidget(row);
++        }
++
++        if (m_candidates.size() > 4) {
++            auto* scroll = new QScrollArea(&card());
++            scroll->setObjectName(QStringLiteral("LadybirdClientCertificateScroll"));
++            scroll->setFrameShape(QFrame::NoFrame);
++            scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
++            scroll->setWidgetResizable(true);
++            scroll->setWidget(rows_container);
++            rows_container->setAutoFillBackground(false);
++            scroll->viewport()->setAutoFillBackground(false);
++            scroll->setFixedHeight(320);
++            content_layout().addWidget(scroll);
++        } else {
++            content_layout().addWidget(rows_container);
++        }
++
++        auto& cancel_button = add_dismiss_button(QStringLiteral("Cancel"));
++        auto& select_button = add_accept_button(QStringLiteral("Continue"), IsPrimary::Yes);
++        select_button.setDefault(true);
++        select_button.setFocus();
++
++        connect(&cancel_button, &QPushButton::clicked, this, [this] {
++            reject();
++        });
++        connect(&select_button, &QPushButton::clicked, this, [this] {
++            accept_selected();
++        });
++        connect(this, &QDialog::rejected, this, [this] {
++            finish_empty();
++        });
++
++        select_row(0);
++
++        QPointer<ClientCertificateDialog> weak_this(this);
++        m_reply.on_cancelled([weak_this] {
++            if (weak_this)
++                weak_this->reject();
++        });
++    }
++
++    virtual ~ClientCertificateDialog() override
++    {
++        finish_empty();
++    }
++
++protected:
++    virtual QString content_style_sheet() const override
++    {
++        auto const& panel = Theme::panel();
++        auto accent = Theme::accent();
++        QColor selected_bg = accent;
++        selected_bg.setAlphaF(Theme::is_dark() ? 0.14 : 0.10);
++        QColor selected_border = accent;
++        selected_border.setAlphaF(Theme::is_dark() ? 0.65 : 0.55);
++        QColor row_bg = panel.control;
++        row_bg.setAlphaF(Theme::is_dark() ? 0.55 : 0.65);
++        QColor row_hover = panel.pressed;
++        QColor row_border = panel.separator;
++        QColor icon_bg = panel.information;
++        QColor badge_bg = panel.control;
++        QColor badge_text = panel.muted;
++
++        return QStringLiteral(R"(
++            QScrollArea#LadybirdClientCertificateScroll,
++            QWidget#LadybirdClientCertificateRows {
++                background: transparent;
++                border: 0;
++            }
++            QFrame#LadybirdClientCertificateRow {
++                background: %1;
++                border: 1px solid %2;
++                border-radius: 9px;
++            }
++            QFrame#LadybirdClientCertificateRow:hover {
++                background: %3;
++            }
++            QFrame#LadybirdClientCertificateRow[selected="true"] {
++                background: %4;
++                border: 1px solid %5;
++            }
++            QFrame#LadybirdClientCertificateRow QLabel#LadybirdClientCertificateIcon {
++                background: %6;
++                border-radius: 8px;
++            }
++            QFrame#LadybirdClientCertificateRow QLabel#LadybirdClientCertificateName {
++                color: %7;
++                font-size: 13px;
++                font-weight: 600;
++            }
++            QFrame#LadybirdClientCertificateRow QLabel#LadybirdClientCertificateMeta {
++                color: %8;
++                font-size: 12px;
++            }
++            QFrame#LadybirdClientCertificateRow QLabel#LadybirdClientCertificateExpiry {
++                color: %8;
++                font-size: 11px;
++            }
++            QFrame#LadybirdClientCertificateRow QLabel#LadybirdClientCertificateBadge {
++                background: %9;
++                color: %10;
++                border-radius: 4px;
++                padding: 1px 6px;
++                font-size: 11px;
++                font-weight: 500;
++            }
++        )")
++            .arg(rgba_css(row_bg))
++            .arg(rgba_css(row_border))
++            .arg(rgba_css(row_hover))
++            .arg(rgba_css(selected_bg))
++            .arg(rgba_css(selected_border))
++            .arg(rgba_css(icon_bg))
++            .arg(rgba_css(panel.text))
++            .arg(rgba_css(panel.muted))
++            .arg(rgba_css(badge_bg))
++            .arg(rgba_css(badge_text));
++    }
++
++    virtual void chrome_style_changed() override
++    {
++        for (auto* row : m_rows)
++            row->update_icons();
++    }
++
++    virtual void keyPressEvent(QKeyEvent* event) override
++    {
++        if (event->key() == Qt::Key_Up && m_selected_index > 0) {
++            select_row(m_selected_index - 1);
++            return;
++        }
++        if (event->key() == Qt::Key_Down && m_selected_index + 1 < m_rows.size()) {
++            select_row(m_selected_index + 1);
++            return;
++        }
++        CardDialog::keyPressEvent(event);
++    }
++
++private:
++    void select_row(size_t index)
++    {
++        if (index >= m_rows.size())
++            return;
++        m_selected_index = index;
++        for (size_t i = 0; i < m_rows.size(); ++i)
++            m_rows[i]->set_selected(i == index);
++    }
++
++    void accept_selected()
++    {
++        if (m_replied)
++            return;
++        if (m_selected_index >= m_candidates.size()) {
++            finish_empty();
++            close();
++            return;
++        }
++        auto& chosen = m_candidates[m_selected_index];
++        auto signing_socket = start_signing_worker(chosen.identity_obj, chosen.key_obj);
++        m_replied = true;
++        if (signing_socket.has_value())
++            m_reply(chosen.certificate_chain_der, signing_socket);
++        else
++            m_reply({}, {});
++        accept();
++    }
++
++    void finish_empty()
++    {
++        if (m_replied)
++            return;
++        m_replied = true;
++        m_reply({}, {});
++    }
++
++    Vector<CandidateIdentity> m_candidates;
++    Vector<CertificateRow*> m_rows;
++    size_t m_selected_index { 0 };
++    IPC::Reply<Vector<ByteBuffer>, Optional<IPC::File>> m_reply;
++    bool m_replied { false };
++};
++
++} // namespace
++
++void select_client_certificate(
++    QWidget* parent,
++    ByteString const& host,
++    u16 port,
++    Vector<ByteBuffer> const& ca_names,
++    IPC::Reply<Vector<ByteBuffer>, Optional<IPC::File>> reply)
++{
++    auto candidates = find_matching_identities(host, port, ca_names);
++    if (candidates.is_empty()) {
++        reply({}, {});
++        return;
++    }
++
++    auto* dialog = new ClientCertificateDialog(parent, host, port, move(candidates), move(reply));
++    dialog->present();
++}
++
++}

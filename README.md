@@ -14,10 +14,12 @@ and `passkeydemo.refineid.fi`), together with its deployment notes.
 `konqueror-bridge/` is a local proxy that does TLS client authentication with a
 card for Konqueror on FreeBSD; see its README.
 
-The [`client-certificates` branch of `petri-koistinen-refineid/ladybird`](https://github.com/petri-koistinen-refineid/ladybird/tree/client-certificates)
-is a generic macOS `Security.framework` / CryptoTokenKit (`kSecAttrAccessGroupToken`)
-TLS client-certificate patch series for Ladybird over OpenSSL 3, useful for
-independent browser mTLS testing (including TLS 1.2 renegotiation on `suomi.fi`).
+`ladybird-client-cert/` snapshots the generic macOS `Security.framework` /
+CryptoTokenKit (`kSecAttrAccessGroupToken`) TLS client-certificate patch series
+for Ladybird over OpenSSL 3 (also tracked on the
+[`client-certificates` branch of `petri-koistinen-refineid/ladybird`](https://github.com/petri-koistinen-refineid/ladybird/tree/client-certificates)),
+useful for independent browser mTLS testing including TLS 1.2 renegotiation on
+`suomi.fi`; see its README.
 
 `rapp-ble-probe/` is a FreeBSD probe of a phone's RAPP GATT server over
 Bluetooth LE, including the pairing offer read; see its README.

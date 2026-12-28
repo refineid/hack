@@ -1,0 +1,2690 @@
+From 9d17aedb0b7b675d5ecd264fb6d244b8cd965640 Mon Sep 17 00:00:00 2001
+From: Petri Koistinen <petri.koistinen@iki.fi>
+Date: Mon, 28 Dec 2026 02:07:40 +0200
+Subject: [PATCH 3/3] RequestServer: Support TLS client certificates via
+ OpenSSL 3 provider
+
+Register an in-process OpenSSL 3 provider ("ladybird-client-cert") that
+implements RSA and EC KEYMGMT and SIGNATURE operations by forwarding
+signing requests over the Unix socket returned by the UI process.
+
+Hook SSL_CTX_set_cert_cb and enable post-handshake authentication so
+initial handshakes, TLS 1.3 post-handshake auth, and TLS 1.2
+renegotiation over pooled keep-alive connections all prompt for a
+matching client certificate and retry seamlessly.
+
+Add OpenSSL 3 mTLS unit tests covering TLS 1.2/1.3 ECDSA P-384,
+RSA-2048 PKCS#1/PSS, and TLS 1.2 renegotiation.
+---
+ Services/RequestServer/Rust/src/aia.rs        |   17 +-
+ .../RequestServer/Rust/src/client_cert.rs     | 1900 +++++++++++++++++
+ Services/RequestServer/Rust/src/curl_sys.rs   |    3 +
+ Services/RequestServer/Rust/src/lib.rs        |    1 +
+ Services/RequestServer/Rust/src/openssl.rs    |    4 +
+ .../RequestServer/Rust/src/openssl_sys.rs     |  163 +-
+ Services/RequestServer/Rust/src/request.rs    |  150 ++
+ Services/RequestServer/Rust/src/server.rs     |  144 +-
+ Services/RequestServer/Rust/src/tls.rs        |    6 +-
+ 9 files changed, 2381 insertions(+), 7 deletions(-)
+
+diff --git a/Services/RequestServer/Rust/src/aia.rs b/Services/RequestServer/Rust/src/aia.rs
+index db31bfbc41c801abc56875f541953ef0b658ef8f..6c2ad753a0cd66b808b49bef00f2530bd74ddbb7 100644
+--- a/Services/RequestServer/Rust/src/aia.rs
++++ b/Services/RequestServer/Rust/src/aia.rs
+@@ -12,10 +12,11 @@ use core::ffi::{c_int, c_long, c_void};
+ use std::cell::{Cell, RefCell};
+ use std::collections::{HashMap, HashSet};
+ use std::rc::Rc;
+-use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
++use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
+ use std::time::{Duration, Instant};
+ 
+ use crate::certificate_exceptions::has_certificate_exception;
++use crate::client_cert::ClientIdentity;
+ use crate::ipc_types::Requests_CertificateError;
+ use crate::openssl::{self, Certificate, CertificateRef, VerificationContext};
+ use crate::openssl_sys::*;
+@@ -103,6 +104,15 @@ pub struct AiaCollector {
+ 
+     #[cfg(target_os = "macos")]
+     pub chain_for_system_verifier: RefCell<Option<ChainForSystemVerifier>>,
++
++    /// Acceptable CA Distinguished Names from a TLS `CertificateRequest` when no client identity was cached yet.
++    pub client_cert_request: RefCell<Option<Vec<Vec<u8>>>>,
++
++    /// Whether this request should proceed without a client certificate (user cancelled or no matching certificates).
++    pub client_cert_declined: Cell<bool>,
++
++    /// The client identity installed on the last TLS handshake, so a signing failure can evict it from the cache.
++    pub used_client_identity: RefCell<Option<Arc<ClientIdentity>>>,
+ }
+ 
+ impl AiaCollector {
+@@ -121,6 +131,9 @@ impl AiaCollector {
+             rejected_certificate: RefCell::default(),
+             #[cfg(target_os = "macos")]
+             chain_for_system_verifier: RefCell::default(),
++            client_cert_request: RefCell::default(),
++            client_cert_declined: Cell::new(false),
++            used_client_identity: RefCell::default(),
+         })
+     }
+ 
+@@ -130,6 +143,8 @@ impl AiaCollector {
+         self.rejected_certificate.take();
+         #[cfg(target_os = "macos")]
+         self.chain_for_system_verifier.take();
++        self.client_cert_request.take();
++        self.used_client_identity.take();
+     }
+ }
+ 
+diff --git a/Services/RequestServer/Rust/src/client_cert.rs b/Services/RequestServer/Rust/src/client_cert.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..062db92643289b1be9a8444e2997a29a5bd06698
+--- /dev/null
++++ b/Services/RequestServer/Rust/src/client_cert.rs
+@@ -0,0 +1,1900 @@
++/*
++ * Copyright (c) 2026-present, the Ladybird developers.
++ *
++ * SPDX-License-Identifier: BSD-2-Clause
++ */
++
++//! TLS client certificate support backed by an out-of-process private-key signer (such as macOS CryptoTokenKit /
++//! Keychain in the UI process) via an OpenSSL 3 provider.
++
++use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
++
++use crate::aia::AiaCollector;
++use crate::openssl::{Certificate, clear_errors};
++use crate::openssl_sys::*;
++
++// Wire algorithm identifiers shared with UI/Qt/ClientCertificateMacOS.mm.
++const ALG_ECDSA_SHA256: u32 = 1;
++const ALG_ECDSA_SHA384: u32 = 2;
++const ALG_ECDSA_SHA512: u32 = 3;
++const ALG_ECDSA_SHA1: u32 = 4;
++const ALG_RSA_PKCS1_SHA256: u32 = 10;
++const ALG_RSA_PKCS1_SHA384: u32 = 11;
++const ALG_RSA_PKCS1_SHA512: u32 = 12;
++const ALG_RSA_PKCS1_SHA1: u32 = 13;
++const ALG_RSA_PKCS1_MD5_SHA1: u32 = 14;
++const ALG_RSA_PSS_SHA256: u32 = 20;
++const ALG_RSA_PSS_SHA384: u32 = 21;
++const ALG_RSA_PSS_SHA512: u32 = 22;
++
++const MAX_SIGNATURE_SIZE: usize = 64 * 1024;
++
++const KEY_PTR_PARAM_NAME: &CStr = c"ladybird-key-ptr";
++const PROVIDER_NAME: &CStr = c"ladybird-client-cert";
++const PROVIDER_PROPS: &CStr = c"provider=ladybird-client-cert";
++
++/// Synchronous framed signing channel connected to the UI process's background signing worker.
++pub struct SigningConnection {
++    #[cfg(unix)]
++    fd: std::os::fd::OwnedFd,
++}
++
++impl SigningConnection {
++    #[cfg(unix)]
++    pub fn from_owned_fd(fd: std::os::fd::OwnedFd) -> Self {
++        Self { fd }
++    }
++
++    #[cfg(unix)]
++    pub fn sign(&mut self, algorithm_id: u32, data: &[u8]) -> Option<Vec<u8>> {
++        use std::os::fd::AsRawFd;
++
++        let raw_fd = self.fd.as_raw_fd();
++        let data_len = u32::try_from(data.len()).ok()?;
++        let mut header = [0u8; 8];
++        header[..4].copy_from_slice(&algorithm_id.to_le_bytes());
++        header[4..8].copy_from_slice(&data_len.to_le_bytes());
++
++        write_all_fd(raw_fd, &header)?;
++        if !data.is_empty() {
++            write_all_fd(raw_fd, data)?;
++        }
++
++        let mut resp_header = [0u8; 5];
++        read_exact_fd(raw_fd, &mut resp_header)?;
++        let status = resp_header[0];
++        let sig_len = u32::from_le_bytes([resp_header[1], resp_header[2], resp_header[3], resp_header[4]]) as usize;
++        if status != 0 || sig_len == 0 || sig_len > MAX_SIGNATURE_SIZE {
++            return None;
++        }
++
++        let mut signature = vec![0u8; sig_len];
++        read_exact_fd(raw_fd, &mut signature)?;
++        Some(signature)
++    }
++
++    #[cfg(not(unix))]
++    pub fn sign(&mut self, _algorithm_id: u32, _data: &[u8]) -> Option<Vec<u8>> {
++        None
++    }
++}
++
++#[cfg(unix)]
++fn write_all_fd(fd: std::os::fd::RawFd, mut bytes: &[u8]) -> Option<()> {
++    while !bytes.is_empty() {
++        // SAFETY: `fd` is a valid open socket and `bytes` is readable for its length.
++        let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
++        if written < 0 {
++            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
++                continue;
++            }
++            return None;
++        }
++        bytes = &bytes[written as usize..];
++    }
++    Some(())
++}
++
++#[cfg(unix)]
++fn read_exact_fd(fd: std::os::fd::RawFd, mut buffer: &mut [u8]) -> Option<()> {
++    while !buffer.is_empty() {
++        // SAFETY: `fd` is a valid open socket and `buffer` is writable for its length.
++        let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
++        if read < 0 {
++            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
++                continue;
++            }
++            return None;
++        }
++        if read == 0 {
++            return None;
++        }
++        buffer = &mut buffer[read as usize..];
++    }
++    Some(())
++}
++
++/// A selected client certificate chain and its private-key signing connection.
++pub struct ClientIdentity {
++    pub leaf: Certificate,
++    pub intermediates: Vec<Certificate>,
++    signer: Mutex<SigningConnection>,
++    signing_failed: AtomicBool,
++}
++
++// SAFETY: OpenSSL's `X509` reference counts are atomic, the certificates are treated as immutable after parsing,
++//         the signing connection is guarded by a `Mutex`, and `RequestServer` uses them on its single thread.
++unsafe impl Send for ClientIdentity {}
++unsafe impl Sync for ClientIdentity {}
++
++impl ClientIdentity {
++    #[cfg(unix)]
++    pub fn from_der_chain_and_fd(chain_der: &[Vec<u8>], fd: std::os::fd::OwnedFd) -> Option<Arc<Self>> {
++        let mut parsed = Vec::with_capacity(chain_der.len());
++        for der in chain_der {
++            parsed.push(Certificate::from_der(der)?);
++        }
++        if parsed.is_empty() {
++            return None;
++        }
++        let leaf = parsed.remove(0);
++        Some(Arc::new(Self {
++            leaf,
++            intermediates: parsed,
++            signer: Mutex::new(SigningConnection::from_owned_fd(fd)),
++            signing_failed: AtomicBool::new(false),
++        }))
++    }
++
++    pub fn has_signing_failed(&self) -> bool {
++        self.signing_failed.load(Ordering::Relaxed)
++    }
++
++    fn sign(&self, algorithm_id: u32, data: &[u8]) -> Option<Vec<u8>> {
++        let mut signer = self.signer.lock().unwrap_or_else(PoisonError::into_inner);
++        let result = signer.sign(algorithm_id, data);
++        if result.is_none() {
++            self.signing_failed.store(true, Ordering::Relaxed);
++        }
++        result
++    }
++}
++
++/// Process-wide cache of user-selected client identities per `(is_private, host, port)`.
++static CLIENT_IDENTITIES: LazyLock<[Mutex<HashMap<(String, u16), Arc<ClientIdentity>>>; 2]> =
++    LazyLock::new(Default::default);
++
++/// Pending `CertificateRequest` CA lists keyed by `(is_private, host, port)`, so even if a pooled TLS connection
++/// (whose `SSL_CTX` still holds an earlier request's `AiaCollector`) triggers TLS 1.2 renegotiation or TLS 1.3
++/// post-handshake authentication for a later request, that later request still sees the `CertificateRequest`.
++static PENDING_CERT_REQUESTS: LazyLock<[Mutex<HashMap<(String, u16), Vec<Vec<u8>>>>; 2]> =
++    LazyLock::new(Default::default);
++
++pub fn take_pending_cert_request(is_private: bool, host: &str, port: u16) -> Option<Vec<Vec<u8>>> {
++    let mut pending = PENDING_CERT_REQUESTS[usize::from(is_private)]
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner);
++    pending.remove(&(host.to_ascii_lowercase(), port))
++}
++
++fn record_pending_cert_request(is_private: bool, host: &str, port: u16, ca_names: Vec<Vec<u8>>) {
++    let mut pending = PENDING_CERT_REQUESTS[usize::from(is_private)]
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner);
++    pending.insert((host.to_ascii_lowercase(), port), ca_names);
++}
++
++pub fn cached_client_identity(is_private: bool, host: &str, port: u16) -> Option<Arc<ClientIdentity>> {
++    let cache = CLIENT_IDENTITIES[usize::from(is_private)]
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner);
++    cache.get(&(host.to_ascii_lowercase(), port)).cloned()
++}
++
++pub fn store_client_identity(is_private: bool, host: String, port: u16, identity: Arc<ClientIdentity>) {
++    let mut cache = CLIENT_IDENTITIES[usize::from(is_private)]
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner);
++    cache.insert((host.to_ascii_lowercase(), port), identity);
++}
++
++pub fn evict_client_identity(is_private: bool, host: &str, port: u16) {
++    let mut cache = CLIENT_IDENTITIES[usize::from(is_private)]
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner);
++    cache.remove(&(host.to_ascii_lowercase(), port));
++}
++
++pub fn clear_client_identities(is_private: bool) {
++    let mut cache = CLIENT_IDENTITIES[usize::from(is_private)]
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner);
++    cache.clear();
++    let mut pending = PENDING_CERT_REQUESTS[usize::from(is_private)]
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner);
++    pending.clear();
++}
++
++// ---------------------------------------------------------------------------
++// OpenSSL 3 custom provider (`ladybird-client-cert`)
++// ---------------------------------------------------------------------------
++
++struct ProviderKey {
++    pubkey: *mut EVP_PKEY,
++    identity: Option<Arc<ClientIdentity>>,
++    is_rsa: bool,
++}
++
++impl Drop for ProviderKey {
++    fn drop(&mut self) {
++        if !self.pubkey.is_null() {
++            // SAFETY: `pubkey` holds a reference owned by this `ProviderKey`.
++            unsafe { EVP_PKEY_free(self.pubkey) };
++        }
++    }
++}
++
++struct SignatureContext {
++    key: Option<Arc<ClientIdentity>>,
++    pubkey_size: usize,
++    is_rsa: bool,
++    digest_name: String,
++    rsa_pss: bool,
++    buffer: Vec<u8>,
++}
++
++impl SignatureContext {
++    fn new(is_rsa: bool) -> Self {
++        Self {
++            key: None,
++            pubkey_size: 0,
++            is_rsa,
++            digest_name: String::new(),
++            rsa_pss: false,
++            buffer: Vec::new(),
++        }
++    }
++
++    fn resolve_algorithm_id(&self) -> Option<u32> {
++        let normalized: String = self
++            .digest_name
++            .chars()
++            .filter(|c| *c != '-' && *c != '_')
++            .map(|c| c.to_ascii_uppercase())
++            .collect();
++
++        if self.is_rsa {
++            if self.rsa_pss {
++                match normalized.as_str() {
++                    "SHA256" | "SHA2256" => Some(ALG_RSA_PSS_SHA256),
++                    "SHA384" | "SHA2384" => Some(ALG_RSA_PSS_SHA384),
++                    "SHA512" | "SHA2512" => Some(ALG_RSA_PSS_SHA512),
++                    _ => None,
++                }
++            } else {
++                match normalized.as_str() {
++                    "SHA256" | "SHA2256" => Some(ALG_RSA_PKCS1_SHA256),
++                    "SHA384" | "SHA2384" => Some(ALG_RSA_PKCS1_SHA384),
++                    "SHA512" | "SHA2512" => Some(ALG_RSA_PKCS1_SHA512),
++                    "SHA1" => Some(ALG_RSA_PKCS1_SHA1),
++                    "MD5SHA1" => Some(ALG_RSA_PKCS1_MD5_SHA1),
++                    _ => None,
++                }
++            }
++        } else {
++            match normalized.as_str() {
++                "SHA256" | "SHA2256" => Some(ALG_ECDSA_SHA256),
++                "SHA384" | "SHA2384" => Some(ALG_ECDSA_SHA384),
++                "SHA512" | "SHA2512" => Some(ALG_ECDSA_SHA512),
++                "SHA1" => Some(ALG_ECDSA_SHA1),
++                _ => None,
++            }
++        }
++    }
++
++    fn sign_message(&self, data: &[u8]) -> Option<Vec<u8>> {
++        let identity = self.key.as_ref()?;
++        let alg_id = self.resolve_algorithm_id()?;
++        identity.sign(alg_id, data)
++    }
++}
++
++// --- KEYMGMT callbacks ---
++
++unsafe extern "C" fn rsa_keymgmt_new(_provctx: *mut c_void) -> *mut c_void {
++    Box::into_raw(Box::new(ProviderKey {
++        pubkey: std::ptr::null_mut(),
++        identity: None,
++        is_rsa: true,
++    }))
++    .cast()
++}
++
++unsafe extern "C" fn ec_keymgmt_new(_provctx: *mut c_void) -> *mut c_void {
++    Box::into_raw(Box::new(ProviderKey {
++        pubkey: std::ptr::null_mut(),
++        identity: None,
++        is_rsa: false,
++    }))
++    .cast()
++}
++
++unsafe extern "C" fn keymgmt_free(keydata: *mut c_void) {
++    if !keydata.is_null() {
++        // SAFETY: `keydata` was allocated by `Box::into_raw` in `*_keymgmt_new` or `keymgmt_dup`.
++        drop(unsafe { Box::from_raw(keydata.cast::<ProviderKey>()) });
++    }
++}
++
++unsafe extern "C" fn keymgmt_dup(keydata: *const c_void, _selection: c_int) -> *mut c_void {
++    if keydata.is_null() {
++        return std::ptr::null_mut();
++    }
++    // SAFETY: `keydata` is a live `ProviderKey`.
++    let src = unsafe { &*keydata.cast::<ProviderKey>() };
++    if !src.pubkey.is_null() {
++        // SAFETY: `src.pubkey` is a live `EVP_PKEY`.
++        if unsafe { EVP_PKEY_up_ref(src.pubkey) } != 1 {
++            return std::ptr::null_mut();
++        }
++    }
++    Box::into_raw(Box::new(ProviderKey {
++        pubkey: src.pubkey,
++        identity: src.identity.clone(),
++        is_rsa: src.is_rsa,
++    }))
++    .cast()
++}
++
++unsafe extern "C" fn keymgmt_has(keydata: *const c_void, selection: c_int) -> c_int {
++    if keydata.is_null() {
++        return 0;
++    }
++    // SAFETY: `keydata` is a live `ProviderKey`.
++    let key = unsafe { &*keydata.cast::<ProviderKey>() };
++    if key.pubkey.is_null() || key.identity.is_none() {
++        return 0;
++    }
++    let supported =
++        OSSL_KEYMGMT_SELECT_PRIVATE_KEY | OSSL_KEYMGMT_SELECT_PUBLIC_KEY | OSSL_KEYMGMT_SELECT_DOMAIN_PARAMETERS;
++    c_int::from((selection & supported) != 0)
++}
++
++unsafe extern "C" fn keymgmt_get_params(keydata: *mut c_void, params: *mut OSSL_PARAM) -> c_int {
++    if keydata.is_null() || params.is_null() {
++        return 0;
++    }
++    // SAFETY: `keydata` is a live `ProviderKey` with a default-provider public key.
++    let key = unsafe { &*keydata.cast::<ProviderKey>() };
++    if key.pubkey.is_null() {
++        return 0;
++    }
++    // SAFETY: `key.pubkey` is a live default-provider `EVP_PKEY` and `params` is valid.
++    unsafe { EVP_PKEY_get_params(key.pubkey, params) }
++}
++
++const fn param_desc(key: &'static CStr, data_type: c_uint) -> OSSL_PARAM {
++    OSSL_PARAM {
++        key: key.as_ptr(),
++        data_type,
++        data: std::ptr::null_mut(),
++        data_size: 0,
++        return_size: 0,
++    }
++}
++
++const PARAM_END: OSSL_PARAM = OSSL_PARAM {
++    key: std::ptr::null(),
++    data_type: 0,
++    data: std::ptr::null_mut(),
++    data_size: 0,
++    return_size: 0,
++};
++
++static RSA_GETTABLE_PARAMS: [OSSL_PARAM; 6] = [
++    param_desc(c"bits", OSSL_PARAM_INTEGER),
++    param_desc(c"security-bits", OSSL_PARAM_INTEGER),
++    param_desc(c"max-size", OSSL_PARAM_INTEGER),
++    param_desc(c"default-digest", OSSL_PARAM_UTF8_STRING),
++    param_desc(c"n", OSSL_PARAM_UNSIGNED_INTEGER),
++    PARAM_END,
++];
++
++static EC_GETTABLE_PARAMS: [OSSL_PARAM; 7] = [
++    param_desc(c"bits", OSSL_PARAM_INTEGER),
++    param_desc(c"security-bits", OSSL_PARAM_INTEGER),
++    param_desc(c"max-size", OSSL_PARAM_INTEGER),
++    param_desc(c"group", OSSL_PARAM_UTF8_STRING),
++    param_desc(c"default-digest", OSSL_PARAM_UTF8_STRING),
++    param_desc(c"pub", OSSL_PARAM_OCTET_STRING),
++    PARAM_END,
++];
++
++static IMPORT_TYPES: [OSSL_PARAM; 2] = [param_desc(KEY_PTR_PARAM_NAME, OSSL_PARAM_OCTET_STRING), PARAM_END];
++
++static RSA_EXPORT_TYPES: [OSSL_PARAM; 3] = [
++    param_desc(c"n", OSSL_PARAM_UNSIGNED_INTEGER),
++    param_desc(c"e", OSSL_PARAM_UNSIGNED_INTEGER),
++    PARAM_END,
++];
++
++static EC_EXPORT_TYPES: [OSSL_PARAM; 3] = [
++    param_desc(c"group", OSSL_PARAM_UTF8_STRING),
++    param_desc(c"pub", OSSL_PARAM_OCTET_STRING),
++    PARAM_END,
++];
++
++unsafe extern "C" fn rsa_keymgmt_gettable_params(_provctx: *mut c_void) -> *const OSSL_PARAM {
++    RSA_GETTABLE_PARAMS.as_ptr()
++}
++
++unsafe extern "C" fn ec_keymgmt_gettable_params(_provctx: *mut c_void) -> *const OSSL_PARAM {
++    EC_GETTABLE_PARAMS.as_ptr()
++}
++
++unsafe extern "C" fn keymgmt_import_types(_selection: c_int) -> *const OSSL_PARAM {
++    IMPORT_TYPES.as_ptr()
++}
++
++unsafe extern "C" fn rsa_keymgmt_export_types(selection: c_int) -> *const OSSL_PARAM {
++    if (selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY) != 0 {
++        return std::ptr::null();
++    }
++    RSA_EXPORT_TYPES.as_ptr()
++}
++
++unsafe extern "C" fn ec_keymgmt_export_types(selection: c_int) -> *const OSSL_PARAM {
++    if (selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY) != 0 {
++        return std::ptr::null();
++    }
++    EC_EXPORT_TYPES.as_ptr()
++}
++
++unsafe extern "C" fn keymgmt_import(keydata: *mut c_void, _selection: c_int, params: *const OSSL_PARAM) -> c_int {
++    if keydata.is_null() || params.is_null() {
++        return 0;
++    }
++    // SAFETY: `params` is a valid OSSL_PARAM list.
++    let param = unsafe { OSSL_PARAM_locate_const(params, KEY_PTR_PARAM_NAME.as_ptr()) };
++    if param.is_null() {
++        return 0;
++    }
++    // SAFETY: `param` was located in `params`.
++    let param_ref = unsafe { &*param };
++    if param_ref.data_type != OSSL_PARAM_OCTET_STRING
++        || param_ref.data.is_null()
++        || param_ref.data_size != size_of::<*mut ProviderKey>()
++    {
++        return 0;
++    }
++    // SAFETY: `create_provider_pkey` placed a `Box::into_raw` pointer here.
++    let incoming_ptr = unsafe { std::ptr::read_unaligned(param_ref.data.cast::<*mut ProviderKey>()) };
++    if incoming_ptr.is_null() {
++        return 0;
++    }
++    // SAFETY: We take ownership of `incoming_ptr` and move its fields into `dest`.
++    let mut incoming = unsafe { Box::from_raw(incoming_ptr) };
++    let dest = unsafe { &mut *keydata.cast::<ProviderKey>() };
++    if !dest.pubkey.is_null() {
++        // SAFETY: `dest.pubkey` was owned by `dest`.
++        unsafe { EVP_PKEY_free(dest.pubkey) };
++    }
++    dest.pubkey = incoming.pubkey;
++    incoming.pubkey = std::ptr::null_mut();
++    dest.identity = incoming.identity.take();
++    dest.is_rsa = incoming.is_rsa;
++    1
++}
++
++unsafe extern "C" fn keymgmt_export(
++    keydata: *mut c_void,
++    selection: c_int,
++    param_cb: OSSL_CALLBACK,
++    cbarg: *mut c_void,
++) -> c_int {
++    if keydata.is_null() || (selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY) != 0 {
++        return 0;
++    }
++    // SAFETY: `keydata` is a live `ProviderKey`.
++    let key = unsafe { &*keydata.cast::<ProviderKey>() };
++    if key.pubkey.is_null() {
++        return 0;
++    }
++    let mut params: *mut OSSL_PARAM = std::ptr::null_mut();
++    // SAFETY: `key.pubkey` is a live default-provider `EVP_PKEY`.
++    if unsafe { EVP_PKEY_todata(key.pubkey, selection, &raw mut params) } != 1 || params.is_null() {
++        return 0;
++    }
++    // SAFETY: `params` is valid until `OSSL_PARAM_free`.
++    let result = unsafe { param_cb(params, cbarg) };
++    unsafe { OSSL_PARAM_free(params) };
++    result
++}
++
++unsafe extern "C" fn keymgmt_match(keydata1: *const c_void, keydata2: *const c_void, _selection: c_int) -> c_int {
++    if keydata1.is_null() || keydata2.is_null() {
++        return 0;
++    }
++    // SAFETY: Both pointers are live `ProviderKey`s.
++    let k1 = unsafe { &*keydata1.cast::<ProviderKey>() };
++    let k2 = unsafe { &*keydata2.cast::<ProviderKey>() };
++    if k1.pubkey.is_null() || k2.pubkey.is_null() {
++        return 0;
++    }
++    // SAFETY: Both public keys are live `EVP_PKEY`s.
++    c_int::from(unsafe { EVP_PKEY_eq(k1.pubkey, k2.pubkey) } == 1)
++}
++
++unsafe extern "C" fn rsa_keymgmt_query_operation_name(_op_id: c_int) -> *const c_char {
++    c"RSA".as_ptr()
++}
++
++unsafe extern "C" fn ec_keymgmt_query_operation_name(_op_id: c_int) -> *const c_char {
++    c"ECDSA".as_ptr()
++}
++
++// --- SIGNATURE callbacks ---
++
++unsafe extern "C" fn rsa_sig_newctx(_provctx: *mut c_void, _propq: *const c_char) -> *mut c_void {
++    Box::into_raw(Box::new(SignatureContext::new(true))).cast()
++}
++
++unsafe extern "C" fn ecdsa_sig_newctx(_provctx: *mut c_void, _propq: *const c_char) -> *mut c_void {
++    Box::into_raw(Box::new(SignatureContext::new(false))).cast()
++}
++
++unsafe extern "C" fn sig_freectx(vctx: *mut c_void) {
++    if !vctx.is_null() {
++        // SAFETY: `vctx` was allocated by `Box::into_raw` in `*_sig_newctx` or `sig_dupctx`.
++        drop(unsafe { Box::from_raw(vctx.cast::<SignatureContext>()) });
++    }
++}
++
++unsafe extern "C" fn sig_dupctx(vctx: *mut c_void) -> *mut c_void {
++    if vctx.is_null() {
++        return std::ptr::null_mut();
++    }
++    // SAFETY: `vctx` is a live `SignatureContext`.
++    let src = unsafe { &*vctx.cast::<SignatureContext>() };
++    Box::into_raw(Box::new(SignatureContext {
++        key: src.key.clone(),
++        pubkey_size: src.pubkey_size,
++        is_rsa: src.is_rsa,
++        digest_name: src.digest_name.clone(),
++        rsa_pss: src.rsa_pss,
++        buffer: src.buffer.clone(),
++    }))
++    .cast()
++}
++
++unsafe extern "C" fn sig_set_ctx_params(vctx: *mut c_void, params: *const OSSL_PARAM) -> c_int {
++    if vctx.is_null() {
++        return 0;
++    }
++    if params.is_null() {
++        return 1;
++    }
++    // SAFETY: `vctx` is a live `SignatureContext` and `params` is a valid OSSL_PARAM list.
++    let ctx = unsafe { &mut *vctx.cast::<SignatureContext>() };
++
++    // SAFETY: `params` is valid.
++    unsafe {
++        let p_digest = OSSL_PARAM_locate_const(params, c"digest".as_ptr());
++        if !p_digest.is_null() {
++            let mut ptr: *const c_char = std::ptr::null();
++            if OSSL_PARAM_get_utf8_string_ptr(p_digest, &raw mut ptr) == 1 && !ptr.is_null() {
++                ctx.digest_name = CStr::from_ptr(ptr).to_string_lossy().into_owned();
++            }
++        }
++
++        let p_pad = OSSL_PARAM_locate_const(params, c"pad-mode".as_ptr());
++        if !p_pad.is_null() {
++            let param_ref = &*p_pad;
++            if param_ref.data_type == OSSL_PARAM_INTEGER {
++                let mut mode: c_int = 0;
++                if OSSL_PARAM_get_int(p_pad, &raw mut mode) == 1 {
++                    if mode == RSA_PKCS1_PSS_PADDING {
++                        ctx.rsa_pss = true;
++                    } else if mode == RSA_PKCS1_PADDING {
++                        ctx.rsa_pss = false;
++                    } else {
++                        return 0;
++                    }
++                }
++            } else {
++                let mut ptr: *const c_char = std::ptr::null();
++                if OSSL_PARAM_get_utf8_string_ptr(p_pad, &raw mut ptr) == 1 && !ptr.is_null() {
++                    let mode = CStr::from_ptr(ptr).to_string_lossy();
++                    if mode.eq_ignore_ascii_case("pss") {
++                        ctx.rsa_pss = true;
++                    } else if mode.eq_ignore_ascii_case("pkcs1") {
++                        ctx.rsa_pss = false;
++                    } else {
++                        return 0;
++                    }
++                }
++            }
++        }
++    }
++
++    1
++}
++
++unsafe extern "C" fn sig_get_ctx_params(vctx: *mut c_void, params: *mut OSSL_PARAM) -> c_int {
++    if vctx.is_null() || params.is_null() {
++        return 0;
++    }
++    // SAFETY: `vctx` is a live `SignatureContext` and `params` is valid.
++    let ctx = unsafe { &*vctx.cast::<SignatureContext>() };
++    unsafe {
++        let p_pad = OSSL_PARAM_locate(params, c"pad-mode".as_ptr());
++        if !p_pad.is_null() {
++            if (*p_pad).data_type == OSSL_PARAM_INTEGER {
++                let mode = if ctx.rsa_pss {
++                    RSA_PKCS1_PSS_PADDING
++                } else {
++                    RSA_PKCS1_PADDING
++                };
++                if OSSL_PARAM_set_int(p_pad, mode) != 1 {
++                    return 0;
++                }
++            } else {
++                let mode = if ctx.rsa_pss { c"pss" } else { c"pkcs1" };
++                if OSSL_PARAM_set_utf8_string(p_pad, mode.as_ptr()) != 1 {
++                    return 0;
++                }
++            }
++        }
++    }
++    1
++}
++
++static SIG_CTX_PARAMS: [OSSL_PARAM; 5] = [
++    param_desc(c"digest", OSSL_PARAM_UTF8_STRING),
++    param_desc(c"pad-mode", OSSL_PARAM_UTF8_STRING),
++    param_desc(c"saltlen", OSSL_PARAM_UTF8_STRING),
++    param_desc(c"mgf1-digest", OSSL_PARAM_UTF8_STRING),
++    PARAM_END,
++];
++
++unsafe extern "C" fn sig_settable_ctx_params(_vctx: *mut c_void, _provctx: *mut c_void) -> *const OSSL_PARAM {
++    SIG_CTX_PARAMS.as_ptr()
++}
++
++unsafe extern "C" fn sig_gettable_ctx_params(_vctx: *mut c_void, _provctx: *mut c_void) -> *const OSSL_PARAM {
++    SIG_CTX_PARAMS.as_ptr()
++}
++
++unsafe fn init_sig_ctx(
++    vctx: *mut c_void,
++    mdname: *const c_char,
++    provkey: *mut c_void,
++    params: *const OSSL_PARAM,
++) -> c_int {
++    if vctx.is_null() || provkey.is_null() {
++        return 0;
++    }
++    // SAFETY: `vctx` and `provkey` are live.
++    let ctx = unsafe { &mut *vctx.cast::<SignatureContext>() };
++    let key = unsafe { &*provkey.cast::<ProviderKey>() };
++    let Some(identity) = key.identity.clone() else {
++        return 0;
++    };
++    if key.pubkey.is_null() {
++        return 0;
++    }
++    let size = unsafe { EVP_PKEY_get_size(key.pubkey) };
++    if size <= 0 {
++        return 0;
++    }
++    ctx.key = Some(identity);
++    ctx.pubkey_size = size as usize;
++    ctx.is_rsa = key.is_rsa;
++    ctx.rsa_pss = false;
++    ctx.buffer.clear();
++    if !mdname.is_null() {
++        // SAFETY: `mdname` is a NUL-terminated digest name.
++        ctx.digest_name = unsafe { CStr::from_ptr(mdname) }.to_string_lossy().into_owned();
++    } else {
++        ctx.digest_name.clear();
++    }
++    unsafe { sig_set_ctx_params(vctx, params) }
++}
++
++unsafe extern "C" fn sig_digest_sign_init(
++    vctx: *mut c_void,
++    mdname: *const c_char,
++    provkey: *mut c_void,
++    params: *const OSSL_PARAM,
++) -> c_int {
++    // SAFETY: Forwarded with live OpenSSL pointers.
++    unsafe { init_sig_ctx(vctx, mdname, provkey, params) }
++}
++
++unsafe extern "C" fn sig_sign_init(vctx: *mut c_void, provkey: *mut c_void, params: *const OSSL_PARAM) -> c_int {
++    // SAFETY: Forwarded with live OpenSSL pointers.
++    unsafe { init_sig_ctx(vctx, std::ptr::null(), provkey, params) }
++}
++
++unsafe extern "C" fn sig_digest_sign_update(vctx: *mut c_void, data: *const u8, datalen: usize) -> c_int {
++    if vctx.is_null() {
++        return 0;
++    }
++    // SAFETY: `vctx` is a live `SignatureContext`, and `data` is readable for `datalen` bytes.
++    let ctx = unsafe { &mut *vctx.cast::<SignatureContext>() };
++    if datalen > 0 {
++        if data.is_null() {
++            return 0;
++        }
++        let slice = unsafe { ak::slice_from_raw_parts(data, datalen) };
++        ctx.buffer.extend_from_slice(slice);
++    }
++    1
++}
++
++unsafe fn write_signature_out(
++    ctx: &SignatureContext,
++    sig: *mut u8,
++    siglen: *mut usize,
++    sigsize: usize,
++    message: &[u8],
++) -> c_int {
++    if siglen.is_null() {
++        return 0;
++    }
++    if sig.is_null() {
++        // SAFETY: `siglen` is writable.
++        unsafe { *siglen = ctx.pubkey_size };
++        return 1;
++    }
++    let Some(signature) = ctx.sign_message(message) else {
++        return 0;
++    };
++    if signature.len() > sigsize {
++        return 0;
++    }
++    // SAFETY: `sig` is writable for `sigsize >= signature.len()` bytes, and `siglen` is writable.
++    unsafe {
++        std::ptr::copy_nonoverlapping(signature.as_ptr(), sig, signature.len());
++        *siglen = signature.len();
++    }
++    1
++}
++
++unsafe extern "C" fn sig_digest_sign_final(
++    vctx: *mut c_void,
++    sig: *mut u8,
++    siglen: *mut usize,
++    sigsize: usize,
++) -> c_int {
++    if vctx.is_null() {
++        return 0;
++    }
++    // SAFETY: `vctx` is a live `SignatureContext`.
++    let ctx = unsafe { &*vctx.cast::<SignatureContext>() };
++    // SAFETY: Forwarded with OpenSSL's output buffers.
++    unsafe { write_signature_out(ctx, sig, siglen, sigsize, &ctx.buffer) }
++}
++
++unsafe extern "C" fn sig_digest_sign(
++    vctx: *mut c_void,
++    sig: *mut u8,
++    siglen: *mut usize,
++    sigsize: usize,
++    tbs: *const u8,
++    tbslen: usize,
++) -> c_int {
++    if vctx.is_null() {
++        return 0;
++    }
++    // SAFETY: `vctx` is a live `SignatureContext`, and `tbs` is readable for `tbslen` bytes.
++    let ctx = unsafe { &*vctx.cast::<SignatureContext>() };
++    let message = if tbslen == 0 {
++        &[][..]
++    } else if tbs.is_null() {
++        return 0;
++    } else {
++        unsafe { ak::slice_from_raw_parts(tbs, tbslen) }
++    };
++    // SAFETY: Forwarded with OpenSSL's output buffers.
++    unsafe { write_signature_out(ctx, sig, siglen, sigsize, message) }
++}
++
++// --- Dispatch tables ---
++
++const fn dispatch_entry(id: c_int, func: unsafe extern "C" fn()) -> OSSL_DISPATCH {
++    OSSL_DISPATCH {
++        function_id: id,
++        function: Some(func),
++    }
++}
++
++const DISPATCH_END: OSSL_DISPATCH = OSSL_DISPATCH {
++    function_id: 0,
++    function: None,
++};
++
++macro_rules! fn_ptr {
++    ($f:expr) => {
++        // SAFETY: OpenSSL's `OSSL_DISPATCH` stores type-erased function pointers keyed by `function_id`.
++        unsafe { std::mem::transmute::<_, unsafe extern "C" fn()>($f as *const ()) }
++    };
++}
++
++static RSA_KEYMGMT_DISPATCH: [OSSL_DISPATCH; 13] = [
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_NEW,
++        fn_ptr!(rsa_keymgmt_new as unsafe extern "C" fn(*mut c_void) -> *mut c_void),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_FREE,
++        fn_ptr!(keymgmt_free as unsafe extern "C" fn(*mut c_void)),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_DUP,
++        fn_ptr!(keymgmt_dup as unsafe extern "C" fn(*const c_void, c_int) -> *mut c_void),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_HAS,
++        fn_ptr!(keymgmt_has as unsafe extern "C" fn(*const c_void, c_int) -> c_int),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_GET_PARAMS,
++        fn_ptr!(keymgmt_get_params as unsafe extern "C" fn(*mut c_void, *mut OSSL_PARAM) -> c_int),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_GETTABLE_PARAMS,
++        fn_ptr!(rsa_keymgmt_gettable_params as unsafe extern "C" fn(*mut c_void) -> *const OSSL_PARAM),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_IMPORT,
++        fn_ptr!(keymgmt_import as unsafe extern "C" fn(*mut c_void, c_int, *const OSSL_PARAM) -> c_int),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_IMPORT_TYPES,
++        fn_ptr!(keymgmt_import_types as unsafe extern "C" fn(c_int) -> *const OSSL_PARAM),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_EXPORT,
++        fn_ptr!(keymgmt_export as unsafe extern "C" fn(*mut c_void, c_int, OSSL_CALLBACK, *mut c_void) -> c_int),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_EXPORT_TYPES,
++        fn_ptr!(rsa_keymgmt_export_types as unsafe extern "C" fn(c_int) -> *const OSSL_PARAM),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_MATCH,
++        fn_ptr!(keymgmt_match as unsafe extern "C" fn(*const c_void, *const c_void, c_int) -> c_int),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_QUERY_OPERATION_NAME,
++        fn_ptr!(rsa_keymgmt_query_operation_name as unsafe extern "C" fn(c_int) -> *const c_char),
++    ),
++    DISPATCH_END,
++];
++
++static EC_KEYMGMT_DISPATCH: [OSSL_DISPATCH; 13] = [
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_NEW,
++        fn_ptr!(ec_keymgmt_new as unsafe extern "C" fn(*mut c_void) -> *mut c_void),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_FREE,
++        fn_ptr!(keymgmt_free as unsafe extern "C" fn(*mut c_void)),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_DUP,
++        fn_ptr!(keymgmt_dup as unsafe extern "C" fn(*const c_void, c_int) -> *mut c_void),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_HAS,
++        fn_ptr!(keymgmt_has as unsafe extern "C" fn(*const c_void, c_int) -> c_int),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_GET_PARAMS,
++        fn_ptr!(keymgmt_get_params as unsafe extern "C" fn(*mut c_void, *mut OSSL_PARAM) -> c_int),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_GETTABLE_PARAMS,
++        fn_ptr!(ec_keymgmt_gettable_params as unsafe extern "C" fn(*mut c_void) -> *const OSSL_PARAM),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_IMPORT,
++        fn_ptr!(keymgmt_import as unsafe extern "C" fn(*mut c_void, c_int, *const OSSL_PARAM) -> c_int),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_IMPORT_TYPES,
++        fn_ptr!(keymgmt_import_types as unsafe extern "C" fn(c_int) -> *const OSSL_PARAM),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_EXPORT,
++        fn_ptr!(keymgmt_export as unsafe extern "C" fn(*mut c_void, c_int, OSSL_CALLBACK, *mut c_void) -> c_int),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_EXPORT_TYPES,
++        fn_ptr!(ec_keymgmt_export_types as unsafe extern "C" fn(c_int) -> *const OSSL_PARAM),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_MATCH,
++        fn_ptr!(keymgmt_match as unsafe extern "C" fn(*const c_void, *const c_void, c_int) -> c_int),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_KEYMGMT_QUERY_OPERATION_NAME,
++        fn_ptr!(ec_keymgmt_query_operation_name as unsafe extern "C" fn(c_int) -> *const c_char),
++    ),
++    DISPATCH_END,
++];
++
++static RSA_SIG_DISPATCH: [OSSL_DISPATCH; 14] = [
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_NEWCTX,
++        fn_ptr!(rsa_sig_newctx as unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_FREECTX,
++        fn_ptr!(sig_freectx as unsafe extern "C" fn(*mut c_void)),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_DUPCTX,
++        fn_ptr!(sig_dupctx as unsafe extern "C" fn(*mut c_void) -> *mut c_void),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_SIGN_INIT,
++        fn_ptr!(sig_sign_init as unsafe extern "C" fn(*mut c_void, *mut c_void, *const OSSL_PARAM) -> c_int),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_SIGN,
++        fn_ptr!(
++            sig_digest_sign as unsafe extern "C" fn(*mut c_void, *mut u8, *mut usize, usize, *const u8, usize) -> c_int
++        ),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_DIGEST_SIGN_INIT,
++        fn_ptr!(
++            sig_digest_sign_init
++                as unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void, *const OSSL_PARAM) -> c_int
++        ),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_DIGEST_SIGN_UPDATE,
++        fn_ptr!(sig_digest_sign_update as unsafe extern "C" fn(*mut c_void, *const u8, usize) -> c_int),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_DIGEST_SIGN_FINAL,
++        fn_ptr!(sig_digest_sign_final as unsafe extern "C" fn(*mut c_void, *mut u8, *mut usize, usize) -> c_int),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_DIGEST_SIGN,
++        fn_ptr!(
++            sig_digest_sign as unsafe extern "C" fn(*mut c_void, *mut u8, *mut usize, usize, *const u8, usize) -> c_int
++        ),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_SET_CTX_PARAMS,
++        fn_ptr!(sig_set_ctx_params as unsafe extern "C" fn(*mut c_void, *const OSSL_PARAM) -> c_int),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_SETTABLE_CTX_PARAMS,
++        fn_ptr!(sig_settable_ctx_params as unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const OSSL_PARAM),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_GET_CTX_PARAMS,
++        fn_ptr!(sig_get_ctx_params as unsafe extern "C" fn(*mut c_void, *mut OSSL_PARAM) -> c_int),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_GETTABLE_CTX_PARAMS,
++        fn_ptr!(sig_gettable_ctx_params as unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const OSSL_PARAM),
++    ),
++    DISPATCH_END,
++];
++
++static ECDSA_SIG_DISPATCH: [OSSL_DISPATCH; 14] = [
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_NEWCTX,
++        fn_ptr!(ecdsa_sig_newctx as unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_FREECTX,
++        fn_ptr!(sig_freectx as unsafe extern "C" fn(*mut c_void)),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_DUPCTX,
++        fn_ptr!(sig_dupctx as unsafe extern "C" fn(*mut c_void) -> *mut c_void),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_SIGN_INIT,
++        fn_ptr!(sig_sign_init as unsafe extern "C" fn(*mut c_void, *mut c_void, *const OSSL_PARAM) -> c_int),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_SIGN,
++        fn_ptr!(
++            sig_digest_sign as unsafe extern "C" fn(*mut c_void, *mut u8, *mut usize, usize, *const u8, usize) -> c_int
++        ),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_DIGEST_SIGN_INIT,
++        fn_ptr!(
++            sig_digest_sign_init
++                as unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void, *const OSSL_PARAM) -> c_int
++        ),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_DIGEST_SIGN_UPDATE,
++        fn_ptr!(sig_digest_sign_update as unsafe extern "C" fn(*mut c_void, *const u8, usize) -> c_int),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_DIGEST_SIGN_FINAL,
++        fn_ptr!(sig_digest_sign_final as unsafe extern "C" fn(*mut c_void, *mut u8, *mut usize, usize) -> c_int),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_DIGEST_SIGN,
++        fn_ptr!(
++            sig_digest_sign as unsafe extern "C" fn(*mut c_void, *mut u8, *mut usize, usize, *const u8, usize) -> c_int
++        ),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_SET_CTX_PARAMS,
++        fn_ptr!(sig_set_ctx_params as unsafe extern "C" fn(*mut c_void, *const OSSL_PARAM) -> c_int),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_SETTABLE_CTX_PARAMS,
++        fn_ptr!(sig_settable_ctx_params as unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const OSSL_PARAM),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_GET_CTX_PARAMS,
++        fn_ptr!(sig_get_ctx_params as unsafe extern "C" fn(*mut c_void, *mut OSSL_PARAM) -> c_int),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_SIGNATURE_GETTABLE_CTX_PARAMS,
++        fn_ptr!(sig_gettable_ctx_params as unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const OSSL_PARAM),
++    ),
++    DISPATCH_END,
++];
++
++const ALGO_END: OSSL_ALGORITHM = OSSL_ALGORITHM {
++    algorithm_names: std::ptr::null(),
++    property_definition: std::ptr::null(),
++    implementation: std::ptr::null(),
++    algorithm_description: std::ptr::null(),
++};
++
++static KEYMGMT_ALGORITHMS: [OSSL_ALGORITHM; 3] = [
++    OSSL_ALGORITHM {
++        algorithm_names: c"RSA:rsaEncryption:1.2.840.113549.1.1.1".as_ptr(),
++        property_definition: PROVIDER_PROPS.as_ptr(),
++        implementation: RSA_KEYMGMT_DISPATCH.as_ptr(),
++        algorithm_description: c"Ladybird client-cert RSA keymgmt".as_ptr(),
++    },
++    OSSL_ALGORITHM {
++        algorithm_names: c"EC:id-ecPublicKey:1.2.840.10045.2.1".as_ptr(),
++        property_definition: PROVIDER_PROPS.as_ptr(),
++        implementation: EC_KEYMGMT_DISPATCH.as_ptr(),
++        algorithm_description: c"Ladybird client-cert EC keymgmt".as_ptr(),
++    },
++    ALGO_END,
++];
++
++static SIGNATURE_ALGORITHMS: [OSSL_ALGORITHM; 3] = [
++    OSSL_ALGORITHM {
++        algorithm_names: c"RSA:rsaEncryption:1.2.840.113549.1.1.1".as_ptr(),
++        property_definition: PROVIDER_PROPS.as_ptr(),
++        implementation: RSA_SIG_DISPATCH.as_ptr(),
++        algorithm_description: c"Ladybird client-cert RSA signature".as_ptr(),
++    },
++    OSSL_ALGORITHM {
++        algorithm_names: c"ECDSA".as_ptr(),
++        property_definition: PROVIDER_PROPS.as_ptr(),
++        implementation: ECDSA_SIG_DISPATCH.as_ptr(),
++        algorithm_description: c"Ladybird client-cert ECDSA signature".as_ptr(),
++    },
++    ALGO_END,
++];
++
++unsafe extern "C" fn provider_query(
++    _provctx: *mut c_void,
++    operation_id: c_int,
++    no_cache: *mut c_int,
++) -> *const OSSL_ALGORITHM {
++    if !no_cache.is_null() {
++        // SAFETY: `no_cache` is writable.
++        unsafe { *no_cache = 0 };
++    }
++    match operation_id {
++        OSSL_OP_KEYMGMT => KEYMGMT_ALGORITHMS.as_ptr(),
++        OSSL_OP_SIGNATURE => SIGNATURE_ALGORITHMS.as_ptr(),
++        _ => std::ptr::null(),
++    }
++}
++
++unsafe extern "C" fn provider_teardown(_provctx: *mut c_void) {}
++
++static PROVIDER_DISPATCH: [OSSL_DISPATCH; 3] = [
++    dispatch_entry(
++        OSSL_FUNC_PROVIDER_QUERY_OPERATION,
++        fn_ptr!(provider_query as unsafe extern "C" fn(*mut c_void, c_int, *mut c_int) -> *const OSSL_ALGORITHM),
++    ),
++    dispatch_entry(
++        OSSL_FUNC_PROVIDER_TEARDOWN,
++        fn_ptr!(provider_teardown as unsafe extern "C" fn(*mut c_void)),
++    ),
++    DISPATCH_END,
++];
++
++unsafe extern "C" fn provider_init(
++    _handle: *const OSSL_CORE_HANDLE,
++    _in_dispatch: *const OSSL_DISPATCH,
++    out_dispatch: *mut *const OSSL_DISPATCH,
++    provctx: *mut *mut c_void,
++) -> c_int {
++    // SAFETY: OpenSSL passes writable out pointers.
++    unsafe {
++        *out_dispatch = PROVIDER_DISPATCH.as_ptr();
++        *provctx = std::ptr::null_mut();
++    }
++    1
++}
++
++/// Loads the built-in default provider first (so OpenSSL keeps using it for all regular operations) and then loads our
++/// client-certificate provider once per process.
++fn ensure_provider_loaded() -> bool {
++    static LOADED: OnceLock<bool> = OnceLock::new();
++    *LOADED.get_or_init(|| {
++        // SAFETY: Calling into linked OpenSSL 3 library with static C strings and static provider init callback.
++        unsafe {
++            let default_provider = OSSL_PROVIDER_load(std::ptr::null_mut(), c"default".as_ptr());
++            if default_provider.is_null() {
++                clear_errors();
++                return false;
++            }
++            if OSSL_PROVIDER_add_builtin(std::ptr::null_mut(), PROVIDER_NAME.as_ptr(), Some(provider_init)) != 1 {
++                clear_errors();
++                return false;
++            }
++            let our_provider = OSSL_PROVIDER_load(std::ptr::null_mut(), PROVIDER_NAME.as_ptr());
++            if our_provider.is_null() {
++                clear_errors();
++                return false;
++            }
++            true
++        }
++    })
++}
++
++/// Builds an OpenSSL `EVP_PKEY` backed by our custom provider for the given `ClientIdentity`.
++fn create_provider_pkey(identity: &Arc<ClientIdentity>) -> Option<*mut EVP_PKEY> {
++    if !ensure_provider_loaded() {
++        return None;
++    }
++
++    // SAFETY: `identity.leaf` holds a live `X509`.
++    let pubkey = unsafe { X509_get_pubkey(identity.leaf.as_ptr()) };
++    if pubkey.is_null() {
++        clear_errors();
++        return None;
++    }
++
++    // SAFETY: `pubkey` is a live `EVP_PKEY`.
++    let (alg_name, is_rsa) = unsafe {
++        if EVP_PKEY_is_a(pubkey, c"RSA".as_ptr()) == 1 {
++            (c"RSA", true)
++        } else if EVP_PKEY_is_a(pubkey, c"EC".as_ptr()) == 1 {
++            (c"EC", false)
++        } else {
++            EVP_PKEY_free(pubkey);
++            return None;
++        }
++    };
++
++    let ctx = unsafe { EVP_PKEY_CTX_new_from_name(std::ptr::null_mut(), alg_name.as_ptr(), PROVIDER_PROPS.as_ptr()) };
++    if ctx.is_null() {
++        unsafe { EVP_PKEY_free(pubkey) };
++        clear_errors();
++        return None;
++    }
++
++    if unsafe { EVP_PKEY_fromdata_init(ctx) } != 1 {
++        unsafe {
++            EVP_PKEY_CTX_free(ctx);
++            EVP_PKEY_free(pubkey);
++        }
++        clear_errors();
++        return None;
++    }
++
++    let raw_key = Box::into_raw(Box::new(ProviderKey {
++        pubkey,
++        identity: Some(Arc::clone(identity)),
++        is_rsa,
++    }));
++    let mut ptr_storage = raw_key;
++    let mut params = [
++        OSSL_PARAM {
++            key: KEY_PTR_PARAM_NAME.as_ptr(),
++            data_type: OSSL_PARAM_OCTET_STRING,
++            data: (&raw mut ptr_storage).cast(),
++            data_size: size_of::<*mut ProviderKey>(),
++            return_size: 0,
++        },
++        PARAM_END,
++    ];
++
++    let mut pkey: *mut EVP_PKEY = std::ptr::null_mut();
++    // SAFETY: `ctx` is initialized for `fromdata`, and `params` is properly NUL-terminated with `PARAM_END`.
++    let result = unsafe {
++        EVP_PKEY_fromdata(
++            ctx,
++            &raw mut pkey,
++            OSSL_KEYMGMT_SELECT_KEYPAIR | OSSL_KEYMGMT_SELECT_DOMAIN_PARAMETERS,
++            params.as_mut_ptr(),
++        )
++    };
++    unsafe { EVP_PKEY_CTX_free(ctx) };
++
++    if result != 1 || pkey.is_null() {
++        // NB: `keymgmt_import` only takes ownership of `raw_key` when it succeeds; if `fromdata` failed before
++        //     `keymgmt_import` ran, reclaim `raw_key` here. (If `keymgmt_import` succeeded, `fromdata` won't fail.)
++        // SAFETY: `raw_key` was not consumed on failure.
++        drop(unsafe { Box::from_raw(raw_key) });
++        clear_errors();
++        return None;
++    }
++
++    Some(pkey)
++}
++
++/// Extracts the DER-encoded X.500 Distinguished Names from OpenSSL's `SSL_get_client_CA_list`.
++unsafe fn extract_client_ca_names(ssl: *const SSL) -> Vec<Vec<u8>> {
++    let mut names = Vec::new();
++    // SAFETY: `ssl` is a live SSL connection during handshake.
++    let ca_list = unsafe { SSL_get_client_CA_list(ssl) };
++    let count = unsafe { stack_length(ca_list) };
++    for i in 0..count {
++        // SAFETY: `i` is in bounds for `ca_list`.
++        let name: *const X509_NAME = unsafe { OPENSSL_sk_value(ca_list, i).cast() };
++        if name.is_null() {
++            continue;
++        }
++        let mut der: *mut u8 = std::ptr::null_mut();
++        // SAFETY: `name` is a live `X509_NAME`; OpenSSL allocates `der` which we free with `CRYPTO_free`.
++        let length = unsafe { i2d_X509_NAME(name, &raw mut der) };
++        if length > 0 && !der.is_null() {
++            let bytes = unsafe { ak::slice_from_raw_parts(der.cast_const(), length as usize) }.to_vec();
++            unsafe { CRYPTO_free(der.cast(), c"".as_ptr(), 0) };
++            names.push(bytes);
++        }
++    }
++    names
++}
++
++/// OpenSSL `SSL_CTX_set_cert_cb` callback invoked whenever a server sends a TLS `CertificateRequest` (TLS 1.2 initial
++/// handshake, TLS 1.2 renegotiation, TLS 1.3 initial handshake, or TLS 1.3 post-handshake authentication).
++unsafe extern "C" fn client_cert_callback(ssl: *mut SSL, arg: *mut c_void) -> c_int {
++    if ssl.is_null() || arg.is_null() {
++        return 1;
++    }
++    // SAFETY: `apply_aia_verification` keeps the `Rc<AiaCollector>` alive in the `SSL_CTX` ex-data for as long as the
++    //         context and any SSL derived from it exist.
++    let collector = unsafe { &*arg.cast::<AiaCollector>() };
++
++    // If the user declined or no matching client certificates were found for this request, proceed without a client
++    // certificate so OpenSSL sends an empty Certificate message and the server renders its normal error page.
++    if collector.client_cert_declined.get() {
++        return 1;
++    }
++
++    if let Some(identity) = cached_client_identity(collector.is_private, &collector.host, collector.port) {
++        let Some(pkey) = create_provider_pkey(&identity) else {
++            ak::warnln!(
++                "RequestServer: Failed to build OpenSSL provider key for client certificate on {}:{}",
++                collector.host,
++                collector.port
++            );
++            return 1;
++        };
++
++        // SAFETY: `ssl`, `identity.leaf`, `identity.intermediates`, and `pkey` are all live OpenSSL objects.
++        let installed = unsafe {
++            let cert_ok = SSL_use_certificate(ssl, identity.leaf.as_ptr()) == 1;
++            let key_ok = cert_ok && SSL_use_PrivateKey(ssl, pkey) == 1;
++            EVP_PKEY_free(pkey);
++            if key_ok {
++                SSL_clear_chain_certs(ssl);
++                for intermediate in &identity.intermediates {
++                    SSL_add1_chain_cert(ssl, intermediate.as_ptr());
++                }
++            } else {
++                clear_errors();
++            }
++            key_ok
++        };
++
++        if installed {
++            *collector.used_client_identity.borrow_mut() = Some(identity);
++        } else {
++            ak::warnln!(
++                "RequestServer: Failed to install client certificate on {}:{}",
++                collector.host,
++                collector.port
++            );
++        }
++        return 1;
++    }
++
++    // No identity is cached yet: record the server's acceptable CA DNs and abort this handshake cleanly before sending
++    // an empty client certificate, so RequestServer can asynchronously ask the UI process to select a certificate and
++    // retry the request.
++    // SAFETY: `ssl` is a live SSL connection in handshake.
++    let ca_names = unsafe { extract_client_ca_names(ssl) };
++    record_pending_cert_request(collector.is_private, &collector.host, collector.port, ca_names.clone());
++    *collector.client_cert_request.borrow_mut() = Some(ca_names);
++    0
++}
++
++/// Enables TLS client certificate handling (including TLS 1.3 post-handshake authentication) on a site's `SSL_CTX`.
++///
++/// # Safety
++/// `ssl_context` must be a live `SSL_CTX`, and `collector` must remain alive for as long as `ssl_context` lives
++/// (guaranteed by `apply_aia_verification` storing an `Rc<AiaCollector>` in `ssl_context` ex-data).
++pub unsafe fn apply_client_certificate_support(ssl_context: *mut SSL_CTX, collector: *const AiaCollector) {
++    // SAFETY: `ssl_context` is live and `collector` outlives it via `SSL_CTX` ex-data.
++    unsafe {
++        SSL_CTX_set_post_handshake_auth(ssl_context, 1);
++        SSL_CTX_set_cert_cb(ssl_context, Some(client_cert_callback), collector.cast_mut().cast());
++    }
++}
++
++#[cfg(all(test, unix))]
++mod tests {
++    use super::*;
++    use core::ffi::c_long;
++    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
++
++    use libcrypto_rust as _;
++
++    unsafe extern "C" {
++        fn TLS_server_method() -> *const SSL_METHOD;
++        fn SSL_new(ctx: *mut SSL_CTX) -> *mut SSL;
++        fn SSL_free(ssl: *mut SSL);
++        fn SSL_set_bio(ssl: *mut SSL, rbio: *mut BIO, wbio: *mut BIO);
++        fn SSL_connect(ssl: *mut SSL) -> c_int;
++        fn SSL_accept(ssl: *mut SSL) -> c_int;
++        fn SSL_read(ssl: *mut SSL, buf: *mut c_void, num: c_int) -> c_int;
++        fn SSL_write(ssl: *mut SSL, buf: *const c_void, num: c_int) -> c_int;
++        fn SSL_renegotiate(ssl: *mut SSL) -> c_int;
++        fn SSL_do_handshake(ssl: *mut SSL) -> c_int;
++        fn SSL_set_verify(ssl: *mut SSL, mode: c_int, callback: Option<SSL_verify_cb>);
++        fn SSL_get_error(ssl: *const SSL, ret: c_int) -> c_int;
++        fn SSL_get1_peer_certificate(ssl: *const SSL) -> *mut X509;
++        fn SSL_CTX_use_certificate(ctx: *mut SSL_CTX, x: *mut X509) -> c_int;
++        fn SSL_CTX_use_PrivateKey(ctx: *mut SSL_CTX, pkey: *mut EVP_PKEY) -> c_int;
++        fn SSL_CTX_set_session_id_context(ctx: *mut SSL_CTX, sid_ctx: *const u8, sid_ctx_len: c_uint) -> c_int;
++        fn BIO_new_bio_pair(bio1: *mut *mut BIO, writebuf1: usize, bio2: *mut *mut BIO, writebuf2: usize) -> c_int;
++        fn BIO_up_ref(bio: *mut BIO) -> c_int;
++        fn EVP_PKEY_Q_keygen(
++            libctx: *mut OSSL_LIB_CTX,
++            propq: *const c_char,
++            type_name: *const c_char,
++            ...
++        ) -> *mut EVP_PKEY;
++        fn X509_new() -> *mut X509;
++        fn X509_set_version(x: *mut X509, version: c_long) -> c_int;
++        fn X509_gmtime_adj(s: *mut c_void, adj: c_long) -> *mut c_void;
++        fn X509_getm_notBefore(x: *const X509) -> *mut c_void;
++        fn X509_getm_notAfter(x: *const X509) -> *mut c_void;
++        fn X509_set_pubkey(x: *mut X509, pkey: *mut EVP_PKEY) -> c_int;
++        fn X509_sign(x: *mut X509, pkey: *mut EVP_PKEY, md: *const EVP_MD) -> c_int;
++        fn X509_get_subject_name(x: *const X509) -> *mut X509_NAME;
++        fn X509_set_issuer_name(x: *mut X509, name: *const X509_NAME) -> c_int;
++        fn X509_NAME_add_entry_by_txt(
++            name: *mut X509_NAME,
++            field: *const c_char,
++            type_: c_int,
++            bytes: *const u8,
++            len: c_int,
++            loc: c_int,
++            set: c_int,
++        ) -> c_int;
++        fn EVP_MD_CTX_new() -> *mut c_void;
++        fn EVP_MD_CTX_free(ctx: *mut c_void);
++        fn EVP_DigestSignInit_ex(
++            ctx: *mut c_void,
++            pctx: *mut *mut EVP_PKEY_CTX,
++            mdname: *const c_char,
++            libctx: *mut OSSL_LIB_CTX,
++            props: *const c_char,
++            pkey: *mut EVP_PKEY,
++            params: *const OSSL_PARAM,
++        ) -> c_int;
++        fn EVP_DigestSign(
++            ctx: *mut c_void,
++            sigret: *mut u8,
++            siglen: *mut usize,
++            tbs: *const u8,
++            tbslen: usize,
++        ) -> c_int;
++        fn ERR_get_error() -> core::ffi::c_ulong;
++        fn ERR_error_string_n(e: core::ffi::c_ulong, buf: *mut c_char, len: usize);
++        #[cfg(not(target_os = "macos"))]
++        fn i2d_X509(certificate: *const X509, output: *mut *mut u8) -> c_int;
++    }
++
++    unsafe fn drain_openssl_errors() -> String {
++        let mut out = String::new();
++        loop {
++            let e = unsafe { ERR_get_error() };
++            if e == 0 {
++                break;
++            }
++            let mut buf = [0 as c_char; 256];
++            unsafe { ERR_error_string_n(e, buf.as_mut_ptr(), buf.len()) };
++            if !out.is_empty() {
++                out.push_str("; ");
++            }
++            out.push_str(&unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy());
++        }
++        out
++    }
++
++    const TLS1_2_VERSION: c_long = 0x0303;
++    const SSL_CTRL_SET_MIN_PROTO_VERSION: c_int = 123;
++    const SSL_CTRL_SET_MAX_PROTO_VERSION: c_int = 124;
++    const SSL_ERROR_WANT_READ: c_int = 2;
++    const SSL_ERROR_WANT_WRITE: c_int = 3;
++    const SSL_VERIFY_FAIL_IF_NO_PEER_CERT: c_int = 0x02;
++    const MBSTRING_UTF8: c_int = 0x1000;
++
++    unsafe fn make_self_signed(cn: &CStr, key_type: &str) -> (*mut X509, *mut EVP_PKEY, Vec<u8>) {
++        unsafe {
++            let pkey = match key_type {
++                "RSA" => EVP_PKEY_Q_keygen(std::ptr::null_mut(), std::ptr::null(), c"RSA".as_ptr(), 2048usize),
++                "P384" => EVP_PKEY_Q_keygen(
++                    std::ptr::null_mut(),
++                    std::ptr::null(),
++                    c"EC".as_ptr(),
++                    c"secp384r1".as_ptr(),
++                ),
++                _ => panic!("unknown key type"),
++            };
++            assert!(!pkey.is_null(), "keygen failed for {key_type}");
++            let x509 = X509_new();
++            assert!(!x509.is_null());
++            assert_eq!(X509_set_version(x509, 2), 1);
++            assert!(!X509_gmtime_adj(X509_getm_notBefore(x509), -3600).is_null());
++            assert!(!X509_gmtime_adj(X509_getm_notAfter(x509), 3600).is_null());
++            assert_eq!(X509_set_pubkey(x509, pkey), 1);
++            let name = X509_get_subject_name(x509);
++            assert_eq!(
++                X509_NAME_add_entry_by_txt(
++                    name,
++                    c"CN".as_ptr(),
++                    MBSTRING_UTF8,
++                    cn.to_bytes().as_ptr(),
++                    cn.to_bytes().len() as c_int,
++                    -1,
++                    0,
++                ),
++                1
++            );
++            assert_eq!(X509_set_issuer_name(x509, name), 1);
++            assert!(X509_sign(x509, pkey, EVP_sha256()) > 0);
++
++            let mut der_ptr: *mut u8 = std::ptr::null_mut();
++            let der_len = i2d_X509(x509, &raw mut der_ptr);
++            assert!(der_len > 0 && !der_ptr.is_null());
++            let der = std::slice::from_raw_parts(der_ptr, der_len as usize).to_vec();
++            CRYPTO_free(der_ptr.cast(), c"".as_ptr(), 0);
++            (x509, pkey, der)
++        }
++    }
++
++    unsafe extern "C" fn accept_any_client_cert(_preverify_ok: c_int, _ctx: *mut X509_STORE_CTX) -> c_int {
++        1
++    }
++
++    fn spawn_mock_signer(real_pkey: *mut EVP_PKEY) -> OwnedFd {
++        let mut fds = [-1 as c_int; 2];
++        assert_eq!(
++            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
++            0
++        );
++        let worker_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
++        let client_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
++        let key_addr = real_pkey as usize;
++
++        std::thread::spawn(move || {
++            let pkey = key_addr as *mut EVP_PKEY;
++            let raw = worker_fd.as_raw_fd();
++            loop {
++                let mut hdr = [0u8; 8];
++                if read_exact_fd(raw, &mut hdr).is_none() {
++                    break;
++                }
++                let alg_id = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
++                let data_len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
++                let mut data = vec![0u8; data_len];
++                if data_len > 0 && read_exact_fd(raw, &mut data).is_none() {
++                    break;
++                }
++
++                let (mdname, pss) = match alg_id {
++                    ALG_ECDSA_SHA256 | ALG_RSA_PKCS1_SHA256 => (c"SHA256", false),
++                    ALG_ECDSA_SHA384 | ALG_RSA_PKCS1_SHA384 => (c"SHA384", false),
++                    ALG_ECDSA_SHA512 | ALG_RSA_PKCS1_SHA512 => (c"SHA512", false),
++                    ALG_ECDSA_SHA1 | ALG_RSA_PKCS1_SHA1 => (c"SHA1", false),
++                    ALG_RSA_PSS_SHA256 => (c"SHA256", true),
++                    ALG_RSA_PSS_SHA384 => (c"SHA384", true),
++                    ALG_RSA_PSS_SHA512 => (c"SHA512", true),
++                    _ => panic!("unexpected alg_id {alg_id}"),
++                };
++
++                let sig = unsafe {
++                    let mctx = EVP_MD_CTX_new();
++                    assert!(!mctx.is_null());
++                    let mut pctx: *mut EVP_PKEY_CTX = std::ptr::null_mut();
++                    let params = [
++                        OSSL_PARAM {
++                            key: if pss { c"pad-mode".as_ptr() } else { std::ptr::null() },
++                            data_type: OSSL_PARAM_UTF8_STRING,
++                            data: c"pss".as_ptr().cast_mut().cast(),
++                            data_size: 3,
++                            return_size: 0,
++                        },
++                        OSSL_PARAM {
++                            key: if pss { c"saltlen".as_ptr() } else { std::ptr::null() },
++                            data_type: OSSL_PARAM_UTF8_STRING,
++                            data: c"digest".as_ptr().cast_mut().cast(),
++                            data_size: 6,
++                            return_size: 0,
++                        },
++                        PARAM_END,
++                    ];
++                    let params_ptr = if pss { params.as_ptr() } else { std::ptr::null() };
++                    assert_eq!(
++                        EVP_DigestSignInit_ex(
++                            mctx,
++                            &raw mut pctx,
++                            mdname.as_ptr(),
++                            std::ptr::null_mut(),
++                            c"provider=default".as_ptr(),
++                            pkey,
++                            params_ptr,
++                        ),
++                        1
++                    );
++                    let mut siglen: usize = 0;
++                    assert_eq!(
++                        EVP_DigestSign(mctx, std::ptr::null_mut(), &raw mut siglen, data.as_ptr(), data.len()),
++                        1
++                    );
++                    let mut out = vec![0u8; siglen];
++                    assert_eq!(
++                        EVP_DigestSign(mctx, out.as_mut_ptr(), &raw mut siglen, data.as_ptr(), data.len()),
++                        1
++                    );
++                    out.truncate(siglen);
++                    EVP_MD_CTX_free(mctx);
++                    out
++                };
++
++                let mut resp = [0u8; 5];
++                resp[0] = 0;
++                resp[1..5].copy_from_slice(&(sig.len() as u32).to_le_bytes());
++                assert!(write_all_fd(raw, &resp).is_some());
++                assert!(write_all_fd(raw, &sig).is_some());
++            }
++            unsafe { EVP_PKEY_free(pkey) };
++        });
++
++        client_fd
++    }
++
++    fn run_mtls_handshake(tls_version: c_long, client_key_type: &str) {
++        unsafe {
++            assert!(ensure_provider_loaded());
++            let (server_cert, server_key, _) = make_self_signed(c"server.test", "P384");
++            let (client_cert, client_key, client_der) = make_self_signed(c"client.test", client_key_type);
++
++            let signer_fd = spawn_mock_signer(client_key);
++            let identity = ClientIdentity::from_der_chain_and_fd(&[client_der], signer_fd).expect("valid identity");
++            let host = format!("mtls-{tls_version}-{client_key_type}.test");
++            store_client_identity(false, host.clone(), 443, identity);
++
++            let server_ctx = SSL_CTX_new(TLS_server_method());
++            assert!(!server_ctx.is_null());
++            assert_eq!(
++                SSL_CTX_ctrl(
++                    server_ctx,
++                    SSL_CTRL_SET_MIN_PROTO_VERSION,
++                    tls_version,
++                    std::ptr::null_mut()
++                ),
++                1
++            );
++            assert_eq!(
++                SSL_CTX_ctrl(
++                    server_ctx,
++                    SSL_CTRL_SET_MAX_PROTO_VERSION,
++                    tls_version,
++                    std::ptr::null_mut()
++                ),
++                1
++            );
++            assert_eq!(SSL_CTX_use_certificate(server_ctx, server_cert), 1);
++            assert_eq!(SSL_CTX_use_PrivateKey(server_ctx, server_key), 1);
++            assert_eq!(SSL_CTX_set_session_id_context(server_ctx, b"reneg".as_ptr(), 5), 1);
++            SSL_CTX_set_options(server_ctx, 1u64 << 16); // SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION
++            SSL_CTX_set_verify(
++                server_ctx,
++                SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
++                Some(accept_any_client_cert),
++            );
++
++            let client_ctx = SSL_CTX_new(TLS_client_method());
++            assert!(!client_ctx.is_null());
++            assert_eq!(
++                SSL_CTX_ctrl(
++                    client_ctx,
++                    SSL_CTRL_SET_MIN_PROTO_VERSION,
++                    tls_version,
++                    std::ptr::null_mut()
++                ),
++                1
++            );
++            assert_eq!(
++                SSL_CTX_ctrl(
++                    client_ctx,
++                    SSL_CTRL_SET_MAX_PROTO_VERSION,
++                    tls_version,
++                    std::ptr::null_mut()
++                ),
++                1
++            );
++            SSL_CTX_set_verify(client_ctx, SSL_VERIFY_NONE, None);
++
++            let collector = AiaCollector::new(false, host.clone(), 443);
++            apply_client_certificate_support(client_ctx, std::rc::Rc::as_ptr(&collector));
++
++            let server_ssl = SSL_new(server_ctx);
++            let client_ssl = SSL_new(client_ctx);
++            let mut client_bio: *mut BIO = std::ptr::null_mut();
++            let mut server_bio: *mut BIO = std::ptr::null_mut();
++            assert_eq!(BIO_new_bio_pair(&raw mut client_bio, 0, &raw mut server_bio, 0), 1);
++            BIO_up_ref(client_bio);
++            BIO_up_ref(server_bio);
++            SSL_set_bio(client_ssl, client_bio, client_bio);
++            SSL_set_bio(server_ssl, server_bio, server_bio);
++
++            let mut client_done = false;
++            let mut server_done = false;
++            for _ in 0..64 {
++                if !client_done {
++                    let rc = SSL_connect(client_ssl);
++                    if rc == 1 {
++                        client_done = true;
++                    } else {
++                        let err = SSL_get_error(client_ssl, rc);
++                        assert!(
++                            err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE,
++                            "client handshake failed for tls={tls_version:#x} key={client_key_type}: rc={rc}, err={err}, ossl={}",
++                            drain_openssl_errors()
++                        );
++                    }
++                }
++                if !server_done {
++                    let rc = SSL_accept(server_ssl);
++                    if rc == 1 {
++                        server_done = true;
++                    } else {
++                        let err = SSL_get_error(server_ssl, rc);
++                        assert!(
++                            err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE,
++                            "server handshake failed for tls={tls_version:#x} key={client_key_type}: rc={rc}, err={err}"
++                        );
++                    }
++                }
++                if client_done && server_done {
++                    break;
++                }
++            }
++
++            assert!(client_done && server_done, "mTLS handshake did not complete");
++            let peer_cert = SSL_get1_peer_certificate(server_ssl);
++            assert!(!peer_cert.is_null(), "server did not receive client certificate");
++            assert_eq!(
++                X509_cmp(peer_cert, client_cert),
++                0,
++                "server received wrong client certificate"
++            );
++
++            X509_free(peer_cert);
++            SSL_free(client_ssl);
++            SSL_free(server_ssl);
++            SSL_CTX_free(client_ctx);
++            SSL_CTX_free(server_ctx);
++            X509_free(server_cert);
++            EVP_PKEY_free(server_key);
++            X509_free(client_cert);
++            evict_client_identity(false, &host, 443);
++        }
++    }
++
++    #[test]
++    fn mtls_tls12_ecdsa_p384_succeeds() {
++        run_mtls_handshake(TLS1_2_VERSION, "P384");
++    }
++
++    #[test]
++    fn mtls_tls13_ecdsa_p384_succeeds() {
++        run_mtls_handshake(TLS1_3_VERSION, "P384");
++    }
++
++    #[test]
++    fn mtls_tls12_rsa_2048_succeeds() {
++        run_mtls_handshake(TLS1_2_VERSION, "RSA");
++    }
++
++    #[test]
++    fn mtls_tls13_rsa_2048_pss_succeeds() {
++        run_mtls_handshake(TLS1_3_VERSION, "RSA");
++    }
++
++    #[test]
++    fn mtls_tls12_renegotiation_ecdsa_p384_succeeds() {
++        unsafe {
++            assert!(ensure_provider_loaded());
++            let (server_cert, server_key, _) = make_self_signed(c"reneg-server.test", "P384");
++            let (client_cert, client_key, client_der) = make_self_signed(c"reneg-client.test", "P384");
++
++            let signer_fd = spawn_mock_signer(client_key);
++            let identity = ClientIdentity::from_der_chain_and_fd(&[client_der], signer_fd).expect("valid identity");
++            let host = "mtls-tls12-reneg.test".to_owned();
++            store_client_identity(false, host.clone(), 443, identity);
++
++            let server_ctx = SSL_CTX_new(TLS_server_method());
++            assert_eq!(
++                SSL_CTX_ctrl(
++                    server_ctx,
++                    SSL_CTRL_SET_MIN_PROTO_VERSION,
++                    TLS1_2_VERSION,
++                    std::ptr::null_mut()
++                ),
++                1
++            );
++            assert_eq!(
++                SSL_CTX_ctrl(
++                    server_ctx,
++                    SSL_CTRL_SET_MAX_PROTO_VERSION,
++                    TLS1_2_VERSION,
++                    std::ptr::null_mut()
++                ),
++                1
++            );
++            assert_eq!(SSL_CTX_use_certificate(server_ctx, server_cert), 1);
++            assert_eq!(SSL_CTX_use_PrivateKey(server_ctx, server_key), 1);
++            assert_eq!(SSL_CTX_set_session_id_context(server_ctx, b"reneg".as_ptr(), 5), 1);
++            SSL_CTX_set_options(server_ctx, 1u64 << 16); // SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION
++
++            let client_ctx = SSL_CTX_new(TLS_client_method());
++            assert_eq!(
++                SSL_CTX_ctrl(
++                    client_ctx,
++                    SSL_CTRL_SET_MIN_PROTO_VERSION,
++                    TLS1_2_VERSION,
++                    std::ptr::null_mut()
++                ),
++                1
++            );
++            assert_eq!(
++                SSL_CTX_ctrl(
++                    client_ctx,
++                    SSL_CTRL_SET_MAX_PROTO_VERSION,
++                    TLS1_2_VERSION,
++                    std::ptr::null_mut()
++                ),
++                1
++            );
++            SSL_CTX_set_verify(client_ctx, SSL_VERIFY_NONE, None);
++
++            let collector = AiaCollector::new(false, host.clone(), 443);
++            apply_client_certificate_support(client_ctx, std::rc::Rc::as_ptr(&collector));
++
++            let server_ssl = SSL_new(server_ctx);
++            let client_ssl = SSL_new(client_ctx);
++            let mut client_bio: *mut BIO = std::ptr::null_mut();
++            let mut server_bio: *mut BIO = std::ptr::null_mut();
++            assert_eq!(BIO_new_bio_pair(&raw mut client_bio, 0, &raw mut server_bio, 0), 1);
++            BIO_up_ref(client_bio);
++            BIO_up_ref(server_bio);
++            SSL_set_bio(client_ssl, client_bio, client_bio);
++            SSL_set_bio(server_ssl, server_bio, server_bio);
++
++            // 1. Initial TLS 1.2 handshake WITHOUT client cert request (common for mTLS login endpoints).
++            let (mut c_done, mut s_done) = (false, false);
++            for _ in 0..64 {
++                if !c_done && SSL_connect(client_ssl) == 1 {
++                    c_done = true;
++                }
++                if !s_done && SSL_accept(server_ssl) == 1 {
++                    s_done = true;
++                }
++                if c_done && s_done {
++                    break;
++                }
++            }
++            assert!(c_done && s_done, "initial TLS 1.2 handshake failed");
++            assert!(SSL_get1_peer_certificate(server_ssl).is_null());
++
++            // 2. Server requests renegotiation WITH mandatory client certificate.
++            //    In OpenSSL, SSL_renegotiate + first SSL_do_handshake sends HelloRequest (returning 1);
++            //    subsequent SSL_read on server + SSL_read/SSL_write on client drives the renegotiated handshake.
++            SSL_set_verify(
++                server_ssl,
++                SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
++                Some(accept_any_client_cert),
++            );
++            assert_eq!(SSL_renegotiate(server_ssl), 1);
++            assert_eq!(SSL_do_handshake(server_ssl), 1);
++            // Force server to expect client's ClientHello instead of returning early:
++            let mut sbuf = [0u8; 64];
++            let mut cbuf = [0u8; 64];
++            let mut client_wrote_ping = false;
++            let mut server_got_ping = false;
++            for _ in 0..64 {
++                let rc_c = SSL_read(client_ssl, cbuf.as_mut_ptr().cast(), cbuf.len() as c_int);
++                if rc_c <= 0 {
++                    let err = SSL_get_error(client_ssl, rc_c);
++                    assert!(
++                        err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE,
++                        "client renegotiation failed: rc={rc_c}, err={err}, ossl={}",
++                        drain_openssl_errors()
++                    );
++                }
++                let rc_s = SSL_read(server_ssl, sbuf.as_mut_ptr().cast(), sbuf.len() as c_int);
++                if rc_s > 0 {
++                    assert_eq!(&sbuf[..rc_s as usize], b"PING");
++                    server_got_ping = true;
++                    break;
++                }
++                let err = SSL_get_error(server_ssl, rc_s);
++                assert!(
++                    err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE,
++                    "server renegotiation failed: rc={rc_s}, err={err}, ossl={}",
++                    drain_openssl_errors()
++                );
++                if !client_wrote_ping {
++                    let w = SSL_write(client_ssl, b"PING".as_ptr().cast(), 4);
++                    if w == 4 {
++                        client_wrote_ping = true;
++                    }
++                }
++            }
++            assert!(server_got_ping, "TLS 1.2 renegotiation did not complete");
++            // Verify application data flows after renegotiation.
++            let msg = b"OK";
++            assert_eq!(SSL_write(server_ssl, msg.as_ptr().cast(), msg.len() as c_int), 2);
++            assert_eq!(SSL_read(client_ssl, cbuf.as_mut_ptr().cast(), cbuf.len() as c_int), 2);
++            assert_eq!(&cbuf[..2], b"OK");
++
++            let peer_cert = SSL_get1_peer_certificate(server_ssl);
++            assert!(
++                !peer_cert.is_null(),
++                "server did not receive client cert during renegotiation"
++            );
++            assert_eq!(X509_cmp(peer_cert, client_cert), 0);
++
++            X509_free(peer_cert);
++            SSL_free(client_ssl);
++            SSL_free(server_ssl);
++            SSL_CTX_free(client_ctx);
++            SSL_CTX_free(server_ctx);
++            X509_free(server_cert);
++            EVP_PKEY_free(server_key);
++            X509_free(client_cert);
++            evict_client_identity(false, &host, 443);
++        }
++    }
++}
+diff --git a/Services/RequestServer/Rust/src/curl_sys.rs b/Services/RequestServer/Rust/src/curl_sys.rs
+index 21e8e7b80b39137f29582f0afe43785ba17d1af5..78dcd8bfcc6c0102da0bc9a6f511f2713a38af47 100644
+--- a/Services/RequestServer/Rust/src/curl_sys.rs
++++ b/Services/RequestServer/Rust/src/curl_sys.rs
+@@ -136,12 +136,15 @@ pub const CURLOPT_NOBODY: LongOption = LongOption(44);
+ pub const CURLOPT_FOLLOWLOCATION: LongOption = LongOption(52);
+ pub const CURLOPT_XFERINFODATA: c_int = 10057;
+ pub const CURLOPT_CAINFO: StringOption = StringOption(10065);
++pub const CURLOPT_FRESH_CONNECT: LongOption = LongOption(74);
++pub const CURLOPT_FORBID_REUSE: LongOption = LongOption(75);
+ pub const CURLOPT_CONNECTTIMEOUT: LongOption = LongOption(78);
+ pub const CURLOPT_SSL_VERIFYHOST: LongOption = LongOption(81);
+ pub const CURLOPT_SSL_CIPHER_LIST: StringOption = StringOption(10083);
+ pub const CURLOPT_NOSIGNAL: LongOption = LongOption(99);
+ pub const CURLOPT_ACCEPT_ENCODING: StringOption = StringOption(10102);
+ pub const CURLOPT_SSL_CTX_DATA: c_int = 10109;
++pub const CURLOPT_SSL_SESSIONID_CACHE: LongOption = LongOption(150);
+ pub const CURLOPT_CLOSESOCKETDATA: c_int = 10209;
+ pub const CURLOPT_CONNECT_ONLY: LongOption = LongOption(141);
+ pub const CURLOPT_RESOLVE: ListOption = ListOption(10203);
+diff --git a/Services/RequestServer/Rust/src/lib.rs b/Services/RequestServer/Rust/src/lib.rs
+index d350d8e41183261f22bcdfe148b6a9333d12ce6e..debb90c514ac4210dcd98a170d302f8f6fb165fa 100644
+--- a/Services/RequestServer/Rust/src/lib.rs
++++ b/Services/RequestServer/Rust/src/lib.rs
+@@ -26,6 +26,7 @@ mod alternative_services;
+ mod byte_queue;
+ mod certificate_exceptions;
+ mod client;
++mod client_cert;
+ mod curl;
+ mod curl_sys;
+ mod debug;
+diff --git a/Services/RequestServer/Rust/src/openssl.rs b/Services/RequestServer/Rust/src/openssl.rs
+index 2fc64fe377eb571fe6ae784f1e03b92da8e19b3d..bbb6c32a1fd4352fce7c1453c776f6bf8ca833f9 100644
+--- a/Services/RequestServer/Rust/src/openssl.rs
++++ b/Services/RequestServer/Rust/src/openssl.rs
+@@ -60,6 +60,10 @@ impl Certificate {
+     pub fn as_ref(&self) -> CertificateRef<'_> {
+         CertificateRef(self.0, PhantomData)
+     }
++
++    pub(crate) fn as_ptr(&self) -> *mut X509 {
++        self.0.as_ptr()
++    }
+ }
+ 
+ impl Clone for Certificate {
+diff --git a/Services/RequestServer/Rust/src/openssl_sys.rs b/Services/RequestServer/Rust/src/openssl_sys.rs
+index 1b94d3ddc7eebb25be7f81acf04b83f724ea90a7..dd73f8772df06b31d35e3be2ea288f51defc53e8 100644
+--- a/Services/RequestServer/Rust/src/openssl_sys.rs
++++ b/Services/RequestServer/Rust/src/openssl_sys.rs
+@@ -35,11 +35,18 @@ opaque_types!(
+     BIO,
+     CRYPTO_EX_DATA,
+     EVP_MD,
++    EVP_PKEY,
++    EVP_PKEY_CTX,
+     OPENSSL_STACK,
++    OSSL_CORE_HANDLE,
++    OSSL_LIB_CTX,
++    OSSL_PROVIDER,
++    SSL,
+     SSL_CIPHER,
+     SSL_CTX,
+     SSL_METHOD,
+     X509,
++    X509_NAME,
+     X509_STORE,
+     X509_STORE_CTX,
+     X509_VERIFY_PARAM,
+@@ -48,9 +55,6 @@ opaque_types!(
+ #[cfg(target_os = "macos")]
+ opaque_types!(ASN1_TIME);
+ 
+-#[cfg(test)]
+-opaque_types!(X509_NAME);
+-
+ /// `GENERAL_NAME`. Every member of the union `d` is a pointer, and the service only reads the names that are strings.
+ #[repr(C)]
+ pub struct GENERAL_NAME {
+@@ -87,6 +91,98 @@ pub type pem_password_cb = unsafe extern "C" fn(*mut c_char, c_int, c_int, *mut
+ pub type SSL_verify_cb = unsafe extern "C" fn(c_int, *mut X509_STORE_CTX) -> c_int;
+ pub type X509_STORE_CTX_verify_cb = unsafe extern "C" fn(c_int, *mut X509_STORE_CTX) -> c_int;
+ pub type SSL_CTX_cert_verify_cb = unsafe extern "C" fn(*mut X509_STORE_CTX, *mut c_void) -> c_int;
++pub type SSL_cert_cb = unsafe extern "C" fn(*mut SSL, *mut c_void) -> c_int;
++pub type OSSL_CALLBACK = unsafe extern "C" fn(*const OSSL_PARAM, *mut c_void) -> c_int;
++pub type OSSL_PROVIDER_INIT_FN = unsafe extern "C" fn(
++    *const OSSL_CORE_HANDLE,
++    *const OSSL_DISPATCH,
++    *mut *const OSSL_DISPATCH,
++    *mut *mut c_void,
++) -> c_int;
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub struct OSSL_DISPATCH {
++    pub function_id: c_int,
++    pub function: Option<unsafe extern "C" fn()>,
++}
++
++// SAFETY: OSSL_DISPATCH holds only function pointers and an integer ID.
++unsafe impl Sync for OSSL_DISPATCH {}
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub struct OSSL_ALGORITHM {
++    pub algorithm_names: *const c_char,
++    pub property_definition: *const c_char,
++    pub implementation: *const OSSL_DISPATCH,
++    pub algorithm_description: *const c_char,
++}
++
++// SAFETY: OSSL_ALGORITHM holds only static strings and static dispatch table pointers.
++unsafe impl Sync for OSSL_ALGORITHM {}
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub struct OSSL_PARAM {
++    pub key: *const c_char,
++    pub data_type: c_uint,
++    pub data: *mut c_void,
++    pub data_size: usize,
++    pub return_size: usize,
++}
++
++// SAFETY: Static OSSL_PARAM descriptor tables contain only static strings and null data pointers.
++unsafe impl Sync for OSSL_PARAM {}
++
++pub const OSSL_OP_KEYMGMT: c_int = 10;
++pub const OSSL_OP_SIGNATURE: c_int = 12;
++
++pub const OSSL_FUNC_PROVIDER_TEARDOWN: c_int = 1024;
++pub const OSSL_FUNC_PROVIDER_QUERY_OPERATION: c_int = 1027;
++
++pub const OSSL_FUNC_KEYMGMT_NEW: c_int = 1;
++pub const OSSL_FUNC_KEYMGMT_FREE: c_int = 10;
++pub const OSSL_FUNC_KEYMGMT_GET_PARAMS: c_int = 11;
++pub const OSSL_FUNC_KEYMGMT_GETTABLE_PARAMS: c_int = 12;
++pub const OSSL_FUNC_KEYMGMT_QUERY_OPERATION_NAME: c_int = 20;
++pub const OSSL_FUNC_KEYMGMT_HAS: c_int = 21;
++pub const OSSL_FUNC_KEYMGMT_MATCH: c_int = 23;
++pub const OSSL_FUNC_KEYMGMT_IMPORT: c_int = 40;
++pub const OSSL_FUNC_KEYMGMT_IMPORT_TYPES: c_int = 41;
++pub const OSSL_FUNC_KEYMGMT_EXPORT: c_int = 42;
++pub const OSSL_FUNC_KEYMGMT_EXPORT_TYPES: c_int = 43;
++pub const OSSL_FUNC_KEYMGMT_DUP: c_int = 44;
++
++pub const OSSL_FUNC_SIGNATURE_NEWCTX: c_int = 1;
++pub const OSSL_FUNC_SIGNATURE_SIGN_INIT: c_int = 2;
++pub const OSSL_FUNC_SIGNATURE_SIGN: c_int = 3;
++pub const OSSL_FUNC_SIGNATURE_DIGEST_SIGN_INIT: c_int = 8;
++pub const OSSL_FUNC_SIGNATURE_DIGEST_SIGN_UPDATE: c_int = 9;
++pub const OSSL_FUNC_SIGNATURE_DIGEST_SIGN_FINAL: c_int = 10;
++pub const OSSL_FUNC_SIGNATURE_DIGEST_SIGN: c_int = 11;
++pub const OSSL_FUNC_SIGNATURE_FREECTX: c_int = 16;
++pub const OSSL_FUNC_SIGNATURE_DUPCTX: c_int = 17;
++pub const OSSL_FUNC_SIGNATURE_GET_CTX_PARAMS: c_int = 18;
++pub const OSSL_FUNC_SIGNATURE_GETTABLE_CTX_PARAMS: c_int = 19;
++pub const OSSL_FUNC_SIGNATURE_SET_CTX_PARAMS: c_int = 20;
++pub const OSSL_FUNC_SIGNATURE_SETTABLE_CTX_PARAMS: c_int = 21;
++
++pub const OSSL_KEYMGMT_SELECT_PRIVATE_KEY: c_int = 0x01;
++pub const OSSL_KEYMGMT_SELECT_PUBLIC_KEY: c_int = 0x02;
++pub const OSSL_KEYMGMT_SELECT_DOMAIN_PARAMETERS: c_int = 0x04;
++pub const OSSL_KEYMGMT_SELECT_KEYPAIR: c_int = OSSL_KEYMGMT_SELECT_PRIVATE_KEY | OSSL_KEYMGMT_SELECT_PUBLIC_KEY;
++
++pub const OSSL_PARAM_INTEGER: c_uint = 1;
++pub const OSSL_PARAM_UNSIGNED_INTEGER: c_uint = 2;
++pub const OSSL_PARAM_UTF8_STRING: c_uint = 4;
++pub const OSSL_PARAM_OCTET_STRING: c_uint = 5;
++
++pub const RSA_PKCS1_PADDING: c_int = 1;
++pub const RSA_PKCS1_PSS_PADDING: c_int = 6;
++
++pub const SSL_CTRL_CHAIN: c_int = 88;
++pub const SSL_CTRL_CHAIN_CERT: c_int = 89;
+ pub type CRYPTO_EX_new =
+     unsafe extern "C" fn(*mut c_void, *mut c_void, *mut CRYPTO_EX_DATA, c_int, c_long, *mut c_void);
+ pub type CRYPTO_EX_dup = unsafe extern "C" fn(
+@@ -237,13 +333,52 @@ unsafe extern "C" {
+     pub fn X509_STORE_CTX_set_ex_data(context: *mut X509_STORE_CTX, index: c_int, data: *mut c_void) -> c_int;
+     pub fn X509_STORE_CTX_get_ex_data(context: *const X509_STORE_CTX, index: c_int) -> *mut c_void;
+     pub fn X509_VERIFY_PARAM_set1(to: *mut X509_VERIFY_PARAM, from: *const X509_VERIFY_PARAM) -> c_int;
++
++    pub fn CRYPTO_free(memory: *mut c_void, file: *const c_char, line: c_int);
++    pub fn X509_get_pubkey(certificate: *mut X509) -> *mut EVP_PKEY;
++    pub fn i2d_X509_NAME(name: *const X509_NAME, output: *mut *mut c_uchar) -> c_int;
++
++    pub fn OSSL_PROVIDER_add_builtin(
++        libctx: *mut OSSL_LIB_CTX,
++        name: *const c_char,
++        init_fn: Option<OSSL_PROVIDER_INIT_FN>,
++    ) -> c_int;
++    pub fn OSSL_PROVIDER_load(libctx: *mut OSSL_LIB_CTX, name: *const c_char) -> *mut OSSL_PROVIDER;
++
++    pub fn EVP_PKEY_free(pkey: *mut EVP_PKEY);
++    pub fn EVP_PKEY_up_ref(pkey: *mut EVP_PKEY) -> c_int;
++    pub fn EVP_PKEY_is_a(pkey: *const EVP_PKEY, name: *const c_char) -> c_int;
++    pub fn EVP_PKEY_get_size(pkey: *const EVP_PKEY) -> c_int;
++    pub fn EVP_PKEY_eq(a: *const EVP_PKEY, b: *const EVP_PKEY) -> c_int;
++    pub fn EVP_PKEY_get_params(pkey: *const EVP_PKEY, params: *mut OSSL_PARAM) -> c_int;
++    pub fn EVP_PKEY_todata(pkey: *const EVP_PKEY, selection: c_int, params: *mut *mut OSSL_PARAM) -> c_int;
++    pub fn EVP_PKEY_CTX_new_from_name(
++        libctx: *mut OSSL_LIB_CTX,
++        name: *const c_char,
++        propquery: *const c_char,
++    ) -> *mut EVP_PKEY_CTX;
++    pub fn EVP_PKEY_CTX_free(ctx: *mut EVP_PKEY_CTX);
++    pub fn EVP_PKEY_fromdata_init(ctx: *mut EVP_PKEY_CTX) -> c_int;
++    pub fn EVP_PKEY_fromdata(
++        ctx: *mut EVP_PKEY_CTX,
++        ppkey: *mut *mut EVP_PKEY,
++        selection: c_int,
++        params: *mut OSSL_PARAM,
++    ) -> c_int;
++
++    pub fn OSSL_PARAM_locate_const(params: *const OSSL_PARAM, key: *const c_char) -> *const OSSL_PARAM;
++    pub fn OSSL_PARAM_locate(params: *mut OSSL_PARAM, key: *const c_char) -> *mut OSSL_PARAM;
++    pub fn OSSL_PARAM_get_int(param: *const OSSL_PARAM, val: *mut c_int) -> c_int;
++    pub fn OSSL_PARAM_get_utf8_string_ptr(param: *const OSSL_PARAM, val: *mut *const c_char) -> c_int;
++    pub fn OSSL_PARAM_set_utf8_string(param: *mut OSSL_PARAM, val: *const c_char) -> c_int;
++    pub fn OSSL_PARAM_set_int(param: *mut OSSL_PARAM, val: c_int) -> c_int;
++    pub fn OSSL_PARAM_free(params: *mut OSSL_PARAM);
+ }
+ 
+ // Used only by the macOS system trust support.
+ #[cfg(target_os = "macos")]
+ unsafe extern "C" {
+     pub fn i2d_X509(certificate: *const X509, output: *mut *mut c_uchar) -> c_int;
+-    pub fn CRYPTO_free(memory: *mut c_void, file: *const c_char, line: c_int);
+     pub fn X509_cmp_current_time(time: *const ASN1_TIME) -> c_int;
+     pub fn X509_get0_notBefore(certificate: *const X509) -> *const ASN1_TIME;
+     pub fn X509_get0_notAfter(certificate: *const X509) -> *const ASN1_TIME;
+@@ -283,6 +418,26 @@ unsafe extern "C" {
+         argument: *mut c_void,
+     );
+     pub fn SSL_CTX_set_ex_data(context: *mut SSL_CTX, index: c_int, data: *mut c_void) -> c_int;
++    pub fn SSL_CTX_set_cert_cb(context: *mut SSL_CTX, callback: Option<SSL_cert_cb>, argument: *mut c_void);
++    pub fn SSL_CTX_set_post_handshake_auth(context: *mut SSL_CTX, val: c_int);
++    pub fn SSL_get_client_CA_list(ssl: *const SSL) -> *mut OPENSSL_STACK;
++    pub fn SSL_use_certificate(ssl: *mut SSL, certificate: *mut X509) -> c_int;
++    pub fn SSL_use_PrivateKey(ssl: *mut SSL, pkey: *mut EVP_PKEY) -> c_int;
++    pub fn SSL_ctrl(ssl: *mut SSL, command: c_int, long_argument: c_long, argument: *mut c_void) -> c_long;
++}
++
++/// # Safety
++/// `ssl` must be a live SSL connection.
++pub unsafe fn SSL_clear_chain_certs(ssl: *mut SSL) -> c_long {
++    // SAFETY: The caller gave a live SSL connection.
++    unsafe { SSL_ctrl(ssl, SSL_CTRL_CHAIN, 0, std::ptr::null_mut()) }
++}
++
++/// # Safety
++/// `ssl` must be a live SSL connection and `certificate` a live X509 certificate.
++pub unsafe fn SSL_add1_chain_cert(ssl: *mut SSL, certificate: *mut X509) -> c_long {
++    // SAFETY: The caller gave a live SSL connection and certificate.
++    unsafe { SSL_ctrl(ssl, SSL_CTRL_CHAIN_CERT, 1, certificate.cast()) }
+ }
+ 
+ /// The number of entries in a stack, where a null stack has none.
+diff --git a/Services/RequestServer/Rust/src/request.rs b/Services/RequestServer/Rust/src/request.rs
+index f3a015ea4543e794a15b2a19df947c774387450e..ccde180eb876b621a1c1579826b4f0406ce13708 100644
+--- a/Services/RequestServer/Rust/src/request.rs
++++ b/Services/RequestServer/Rust/src/request.rs
+@@ -105,6 +105,8 @@ enum State {
+     ServeWebRequestRedirect,
+     /// Wait for an intermediate certificate that the server left out of its chain to be fetched.
+     WaitForAia,
++    /// Wait for the UI process to select a TLS client certificate for the server's origin.
++    WaitForClientCertificate,
+     /// Resolve the URL's host.
+     DnsLookup,
+     /// Retrieve cookies from the UI process.
+@@ -131,6 +133,7 @@ impl State {
+             Self::WaitForWebRequest => "WaitForWebRequest",
+             Self::ServeWebRequestRedirect => "ServeWebRequestRedirect",
+             Self::WaitForAia => "WaitForAIA",
++            Self::WaitForClientCertificate => "WaitForClientCertificate",
+             Self::DnsLookup => "DNSLookup",
+             Self::RetrieveCookie => "RetrieveCookie",
+             Self::Connect => "Connect",
+@@ -497,6 +500,10 @@ pub struct Request {
+     alternative_services_disabled: bool,
+     aia_collector: Option<Rc<AiaCollector>>,
+     aia_fetch_count: usize,
++    attempted_client_cert_selection: bool,
++    force_fresh_connection: bool,
++    forbid_connection_reuse: bool,
++    pending_client_cert_key: Option<(bool, String, u16)>,
+     connect_cache_level: RequestServer_CacheLevel,
+ 
+     url: Url,
+@@ -1116,6 +1123,10 @@ impl Request {
+                 alternative_services_disabled: false,
+                 aia_collector: None,
+                 aia_fetch_count: 0,
++                attempted_client_cert_selection: false,
++                force_fresh_connection: false,
++                forbid_connection_reuse: false,
++                pending_client_cert_key: None,
+                 connect_cache_level: RequestServer_CacheLevel::ResolveOnly,
+                 url: parameters.url,
+                 wire_url: parameters.wire_url,
+@@ -2319,6 +2330,79 @@ impl Request {
+         true
+     }
+ 
++    fn should_retry_after_selecting_client_certificate(&self, curl_result_code: c_int) -> bool {
++        if self.kind != RequestType::Fetch || self.status_code.is_some() || self.attempted_client_cert_selection {
++            return false;
++        }
++        let Some(aia_collector) = &self.aia_collector else {
++            return false;
++        };
++        if aia_collector.client_cert_request.borrow().is_some() {
++            return true;
++        }
++        if curl_result_code != CURLE_OK
++            && let Some(ca_names) = crate::client_cert::take_pending_cert_request(
++                aia_collector.is_private,
++                &aia_collector.host,
++                aia_collector.port,
++            )
++        {
++            *aia_collector.client_cert_request.borrow_mut() = Some(ca_names);
++            return true;
++        }
++        false
++    }
++
++    fn start_client_cert_selection_and_retry(&mut self) {
++        let aia_collector = self
++            .aia_collector
++            .clone()
++            .expect("a request that selects a client certificate has a collector");
++        let ca_names = aia_collector
++            .client_cert_request
++            .borrow_mut()
++            .take()
++            .unwrap_or_default();
++        self.attempted_client_cert_selection = true;
++
++        let is_private = self.client.is_private;
++        let host = aia_collector.host.clone();
++        let port = aia_collector.port;
++        let page_id = self.performance_origin.map(|(_, page_id)| page_id);
++        let key = (is_private, host.to_ascii_lowercase(), port);
++        self.pending_client_cert_key = Some(key);
++
++        self.transition_to_state(State::WaitForClientCertificate);
++        self.server.select_client_certificate(
++            self.this.clone(),
++            self.client.id,
++            page_id,
++            is_private,
++            host,
++            port,
++            ca_names,
++        );
++    }
++
++    pub fn retry_after_client_certificate(&mut self, selected: bool) {
++        self.pending_client_cert_key = None;
++        if self.state != State::WaitForClientCertificate {
++            return;
++        }
++
++        // NB: handle_fetch_state() builds everything anew, string lists included.
++        self.free_curl_structs();
++
++        self.curl_result_code = None;
++        self.force_fresh_connection = true;
++        self.forbid_connection_reuse = !selected;
++        if let Some(aia_collector) = &self.aia_collector {
++            aia_collector.clear_rejection();
++            aia_collector.client_cert_declined.set(!selected);
++        }
++        self.transition_to_state(State::Fetch);
++    }
++
+     fn should_retry_after_fetching_aia_intermediate(&self, curl_result_code: c_int) -> bool {
+         self.kind == RequestType::Fetch
+             && curl_result_code == CURLE_PEER_FAILED_VERIFICATION
+@@ -2485,6 +2569,7 @@ impl Request {
+             State::ServeWebRequestRedirect => self.handle_serve_web_request_redirect_state(),
+             // Whoever fetches the intermediate certificate wakes the request.
+             State::WaitForAia => {}
++            State::WaitForClientCertificate => {}
+             State::DnsLookup => self.handle_dns_lookup_state(),
+             State::RetrieveCookie => self.handle_retrieve_cookie_state(),
+             State::Connect => self.handle_connect_state(),
+@@ -3704,6 +3789,21 @@ impl Request {
+         }
+ 
+         self.set_url_options();
++
++        // Allow ample time for a user to enter a smart-card PIN during a client-certificate TLS handshake.
++        if let Some(host) = self.url.serialized_host()
++            && crate::client_cert::cached_client_identity(self.client.is_private, host, port_or_default(&self.url))
++                .is_some()
++        {
++            self.set_long_option(CURLOPT_CONNECTTIMEOUT, 180);
++        }
++        if self.force_fresh_connection {
++            self.set_long_option(CURLOPT_FRESH_CONNECT, 1);
++        }
++        if self.forbid_connection_reuse {
++            self.set_long_option(CURLOPT_FORBID_REUSE, 1);
++            self.set_long_option(CURLOPT_SSL_SESSIONID_CACHE, 0);
++        }
+         self.set_long_option(CURLOPT_CONNECT_ONLY, 1);
+ 
+         // Pre-populate the multi's hostcache so libcurl skips its threaded resolver entirely.
+@@ -3757,6 +3857,21 @@ impl Request {
+ 
+         self.set_url_options();
+ 
++        // Allow ample time for a user to enter a smart-card PIN during a client-certificate TLS handshake.
++        if let Some(host) = self.url.serialized_host()
++            && crate::client_cert::cached_client_identity(self.client.is_private, host, port_or_default(&self.url))
++                .is_some()
++        {
++            self.set_long_option(CURLOPT_CONNECTTIMEOUT, 180);
++        }
++        if self.force_fresh_connection {
++            self.set_long_option(CURLOPT_FRESH_CONNECT, 1);
++        }
++        if self.forbid_connection_reuse {
++            self.set_long_option(CURLOPT_FORBID_REUSE, 1);
++            self.set_long_option(CURLOPT_SSL_SESSIONID_CACHE, 0);
++        }
++
+         // A burst of requests to a new origin would otherwise each open a connection, even if they could all multiplex
+         // over one. The TLS handshake tells curl if a connection can multiplex. A plain HTTP connection only tells curl
+         // through the response, and that response may be waiting for this very request. An unpatched curl leaves the
+@@ -3981,6 +4096,24 @@ impl Request {
+         if self.delivers_response_to_client() {
+             let curl_result_code = self.curl_result_code.expect("a request that completes has a result");
+ 
++            // If a cached client identity failed to sign (e.g. smart card removed or PIN prompt cancelled), evict it
++            // so the next attempt re-queries Keychain / CryptoTokenKit cleanly.
++            if let Some(aia_collector) = &self.aia_collector
++                && let Some(identity) = aia_collector.used_client_identity.borrow().as_ref()
++                && identity.has_signing_failed()
++            {
++                crate::client_cert::evict_client_identity(
++                    aia_collector.is_private,
++                    &aia_collector.host,
++                    aia_collector.port,
++                );
++            }
++
++            if self.should_retry_after_selecting_client_certificate(curl_result_code) {
++                self.start_client_cert_selection_and_retry();
++                return;
++            }
++
+             if self.should_retry_after_fetching_aia_intermediate(curl_result_code) {
+                 self.start_aia_fetch_and_retry();
+                 return;
+@@ -4085,6 +4218,10 @@ impl Request {
+         self.report_web_request_finished(Some(self.network_error.unwrap_or(Requests_NetworkError::Unknown)));
+         // NB: A transfer lease may keep the request long after it failed, and its filter is to end now.
+         self.fail_response_body_filter();
++
++        if let Some(key) = self.pending_client_cert_key.take() {
++            self.server.cancel_client_certificate_waiter(&key, &self.this);
++        }
+         self.filtered_cache_body = None;
+         // A transfer lease can keep this request alive long after it has failed, so it lets go of its cache entries.
+         self.close_disk_cache_entry(DiskCacheEntryOutcome::Incomplete);
+@@ -4511,6 +4648,15 @@ impl Request {
+             }
+             self.transition_to_state(State::Complete);
+         }
++        if self.state == State::WaitForClientCertificate {
++            if let Some(key) = self.pending_client_cert_key.take() {
++                self.server.cancel_client_certificate_waiter(&key, &self.this);
++            }
++            if let Some(aia_collector) = &self.aia_collector {
++                aia_collector.client_cert_request.borrow_mut().take();
++            }
++            self.transition_to_state(State::Complete);
++        }
+ 
+         Ok(())
+     }
+@@ -4873,6 +5019,10 @@ impl Drop for Request {
+ 
+         self.fail_response_body_filter();
+ 
++        if let Some(key) = self.pending_client_cert_key.take() {
++            self.server.cancel_client_certificate_waiter(&key, &self.this);
++        }
++
+         self.free_curl_structs();
+         if let Some(timer) = self.wait_for_cache_timer.take() {
+             timer.abort();
+diff --git a/Services/RequestServer/Rust/src/server.rs b/Services/RequestServer/Rust/src/server.rs
+index 796b6ac88127562214c720efd45f3a5db4e3d216..58902f3c3d525a10973482b417fb6a95bdf85ee6 100644
+--- a/Services/RequestServer/Rust/src/server.rs
++++ b/Services/RequestServer/Rust/src/server.rs
+@@ -23,7 +23,7 @@ use libhttp_rust::port::is_bad_port;
+ use libhttp_rust::proxy::{Proxy, ProxyConfiguration, ProxyType};
+ use libipc_rust::transport::Transport;
+ use libipc_rust::wire::{ByteString, Utf16String};
+-use libipc_rust::{Arrival, Connection, EndpointMessage, MAX_MESSAGE_ATTACHMENT_COUNT, Misbehavior, Reply};
++use libipc_rust::{Arrival, CallId, Connection, EndpointMessage, MAX_MESSAGE_ATTACHMENT_COUNT, Misbehavior, Reply};
+ use liburl_rust::{BasicParseOptions, Url};
+ use libwebcommon_rust::web_extensions::match_pattern::MatchPatternSet;
+ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+@@ -33,6 +33,7 @@ use crate::aia::clear_aia_state;
+ use crate::alternative_services::AlternativeServiceCache;
+ use crate::certificate_exceptions::add_certificate_exception;
+ use crate::client::{Client, PendingWebSocket, post};
++use crate::client_cert::{self, ClientIdentity};
+ use crate::curl::Multi;
+ use crate::curl_sys::CURL;
+ use crate::debug::{REQUESTSERVER_DEBUG, REQUESTSERVER_WIRE_DEBUG};
+@@ -183,6 +184,14 @@ pub struct Server {
+     /// the last of them is gone.
+     default_resolver: RefCell<Weak<Resolver>>,
+     private_resolver: RefCell<Weak<Resolver>>,
++
++    /// In-flight client certificate selection prompts, coalesced per `(is_private, lowercase_host, port)`.
++    pending_client_cert_selections: RefCell<HashMap<(bool, String, u16), PendingClientCertificateSelection>>,
++}
++
++struct PendingClientCertificateSelection {
++    call_id: Option<CallId>,
++    waiters: Vec<Weak<RefCell<Request>>>,
+ }
+ 
+ fn proxy_is_given_by_name(proxy: &Proxy) -> bool {
+@@ -1753,11 +1762,143 @@ impl Server {
+             self.private_client_count.set(self.private_client_count.get() - 1);
+             if self.private_client_count.get() == 0 {
+                 clear_aia_state(true);
++                client_cert::clear_client_identities(true);
+                 self.alternative_services.borrow_mut().clear(true);
+             }
+         }
+     }
+ 
++    /// Asks the UI process to select a TLS client certificate for `(host, port)`, coalescing concurrent requests for
++    /// the same `(is_private, host, port)` so the user is only prompted once.
++    pub fn select_client_certificate(
++        self: &Rc<Self>,
++        waiter: Weak<RefCell<Request>>,
++        client_id: i32,
++        page_id: Option<u64>,
++        is_private: bool,
++        host: String,
++        port: u16,
++        ca_names: Vec<Vec<u8>>,
++    ) {
++        let key = (is_private, host.to_ascii_lowercase(), port);
++        {
++            let mut pending = self.pending_client_cert_selections.borrow_mut();
++            if let Some(entry) = pending.get_mut(&key) {
++                entry.waiters.push(waiter);
++                return;
++            }
++            pending.insert(
++                key.clone(),
++                PendingClientCertificateSelection {
++                    call_id: None,
++                    waiters: vec![waiter],
++                },
++            );
++        }
++
++        if !self.has_control_connection() {
++            let entry = self.pending_client_cert_selections.borrow_mut().remove(&key);
++            if let Some(entry) = entry {
++                for waiter in entry.waiters {
++                    if let Some(request) = waiter.upgrade() {
++                        request.borrow_mut().retry_after_client_certificate(false);
++                    }
++                }
++            }
++            return;
++        }
++
++        let (sender, receiver) = oneshot::channel();
++        let call = self.control.call(
++            request_server_control_client::messages::SelectClientCertificate {
++                client_id,
++                page_id,
++                host: ByteString(host.clone().into_bytes()),
++                port,
++                ca_names,
++            },
++            move |response| {
++                let _ = sender.send(response);
++            },
++        );
++
++        match call {
++            Ok(call_id) => {
++                if let Some(entry) = self.pending_client_cert_selections.borrow_mut().get_mut(&key) {
++                    entry.call_id = Some(call_id);
++                }
++                let weak_server = Rc::downgrade(self);
++                let key_for_reply = key;
++                let host_for_store = host;
++                tokio::task::spawn_local(async move {
++                    let response = receiver.await.ok().and_then(Result::ok);
++                    let Some(server) = weak_server.upgrade() else {
++                        return;
++                    };
++                    let Some(entry) = server
++                        .pending_client_cert_selections
++                        .borrow_mut()
++                        .remove(&key_for_reply)
++                    else {
++                        return;
++                    };
++
++                    #[cfg(unix)]
++                    let selected = response.and_then(|answer| {
++                        let socket = answer.signing_socket?;
++                        if answer.certificate_chain_der.is_empty() {
++                            return None;
++                        }
++                        ClientIdentity::from_der_chain_and_fd(&answer.certificate_chain_der, socket.0)
++                    });
++                    #[cfg(not(unix))]
++                    let selected: Option<Arc<ClientIdentity>> = {
++                        let _ = response;
++                        None
++                    };
++
++                    let has_identity = if let Some(identity) = selected {
++                        client_cert::store_client_identity(is_private, host_for_store, port, identity);
++                        true
++                    } else {
++                        false
++                    };
++
++                    for waiter in entry.waiters {
++                        if let Some(request) = waiter.upgrade() {
++                            request.borrow_mut().retry_after_client_certificate(has_identity);
++                        }
++                    }
++                });
++            }
++            Err(_) => {
++                if let Some(entry) = self.pending_client_cert_selections.borrow_mut().remove(&key) {
++                    for waiter in entry.waiters {
++                        if let Some(request) = waiter.upgrade() {
++                            request.borrow_mut().retry_after_client_certificate(false);
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    pub fn cancel_client_certificate_waiter(&self, key: &(bool, String, u16), waiter: &Weak<RefCell<Request>>) {
++        let mut pending = self.pending_client_cert_selections.borrow_mut();
++        let Some(entry) = pending.get_mut(key) else {
++            return;
++        };
++        entry
++            .waiters
++            .retain(|candidate| candidate.strong_count() > 0 && !candidate.ptr_eq(waiter));
++        if entry.waiters.is_empty() {
++            if let Some(call_id) = entry.call_id {
++                self.control.cancel_call(call_id);
++            }
++            pending.remove(key);
++        }
++    }
++
+     pub fn uses_configured_dns_server(&self) -> bool {
+         self.dns_settings.borrow().server_hostname.is_some()
+     }
+@@ -1943,6 +2084,7 @@ pub async fn run(control: Transport, options: Options) {
+         dns_settings: RefCell::new(dns_settings),
+         default_resolver: RefCell::default(),
+         private_resolver: RefCell::default(),
++        pending_client_cert_selections: RefCell::default(),
+     });
+ 
+     if let Some(disk_cache) = &server.options.disk_cache {
+diff --git a/Services/RequestServer/Rust/src/tls.rs b/Services/RequestServer/Rust/src/tls.rs
+index aa8ca88b91229118d38df9b8e08b9ed3c67d27be..0d09f14f3f7767043a93c167016dd262172d8539 100644
+--- a/Services/RequestServer/Rust/src/tls.rs
++++ b/Services/RequestServer/Rust/src/tls.rs
+@@ -442,7 +442,11 @@ unsafe extern "C" fn configure_ssl_context(
+         // SAFETY: The context is alive, and the caller gave a collector that an Rc owns.
+         unsafe {
+             let peer = peer_of(ssl_context);
+-            apply_aia_verification(ssl_context, aia_collector.cast::<AiaCollector>().cast_const(), peer);
++            let collector = aia_collector.cast::<AiaCollector>().cast_const();
++            apply_aia_verification(ssl_context, collector, peer);
++            if peer == Peer::Site {
++                crate::client_cert::apply_client_certificate_support(ssl_context, collector);
++            }
+         }
+     }
+ 
