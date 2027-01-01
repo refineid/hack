@@ -31,10 +31,11 @@ Scratchpad of experiments and hacks, not a product.
 
 ## Review
 
+Follow
+[working-method.md](https://github.com/refineid/core/blob/main/Documentation/policy/working-method.md#review)
+and [.agents/skills/deep-code-review/SKILL.md](.agents/skills/deep-code-review/SKILL.md).
 Default to self-review for disposable experiments (include
 `Self-reviewed:` in the squash body). Consider focused review for card,
 radio, or network parsers and code moving toward production. Use deep
-review (one strong reviewer from a distinct training organization via
-[.agents/skills/deep-code-review/SKILL.md](.agents/skills/deep-code-review/SKILL.md))
-for changes to credential custody, signing, trust, security boundaries,
-or agent authority.
+review for changes to credential custody, signing, trust, security
+boundaries, or agent authority.
