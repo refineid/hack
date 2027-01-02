@@ -1,8 +1,8 @@
 #!/bin/sh
-# Copyright 2026 Petri Koistinen
+# Copyright Petri Koistinen
 # SPDX-License-Identifier: Apache-2.0
 # Pre-commit gate for refineid/hack:
-#   0. Check SPDX copyright headers on staged source/script files
+#   0. Run touched-files gate on staged blobs (yearless copyright & SPDX)
 #   1. Check for Git whitespace errors (trailing whitespace, space-tab conflicts)
 #   2. Reject commits that contain only whitespace churn
 #   3. Validate Shell scripts (sh -n, shellcheck if available)
@@ -12,9 +12,7 @@
 set -eu
 
 REPO_TOP=$(git rev-parse --show-toplevel)
-if [ -f "$REPO_TOP/script/check-spdx-headers.py" ]; then
-    PYTHONDONTWRITEBYTECODE=1 python3 "$REPO_TOP/script/check-spdx-headers.py" --staged || exit 1
-fi
+PYTHONDONTWRITEBYTECODE=1 python3 "$REPO_TOP/script/touched-files-gate.py" commit || exit 1
 
 # Determine target commit for diff (HEAD or empty tree for new repo)
 if git rev-parse --verify HEAD >/dev/null 2>&1; then
@@ -91,6 +89,6 @@ fi
 
 if [ "$failed" -ne 0 ]; then
     echo "" >&2
-    echo "Fix the issues above and re-stage, or bypass with: git commit --no-verify" >&2
+    echo "Fix the issues above and re-stage before committing." >&2
     exit 1
 fi
