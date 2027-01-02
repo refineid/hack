@@ -1,0 +1,13 @@
+#!/bin/sh
+# Copyright Petri Koistinen
+# SPDX-License-Identifier: Apache-2.0
+# Keep this script 100% POSIX sh compatible.
+#
+# Mandatory pre-push gate (git config core.hooksPath githooks).
+# Bypassing this hook (--no-verify) is prohibited.
+
+set -eu
+
+REPO_TOP=$(git rev-parse --show-toplevel)
+remote="${1:-origin}"
+exec env PYTHONDONTWRITEBYTECODE=1 python3 "$REPO_TOP/script/touched-files-gate.py" push "$remote"
